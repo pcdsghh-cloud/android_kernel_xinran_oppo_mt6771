@@ -20,6 +20,11 @@ on:
         description: '内核后缀(留空默认,开头别加连字符)'
         required: false
         type: string
+      integrate_ksu:
+        description: '集成 rksu KernelSU（测试用，可关闭）'
+        required: false
+        type: boolean
+        default: true
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -90,6 +95,7 @@ jobs:
           cd ../
       
       - name: 集成rksu
+        if: ${{ inputs.integrate_ksu }}
         id: ksu_version
         run: |
           cd kernel_workspace/common
