@@ -29,7 +29,7 @@ jobs:
             conflicts=$(git diff --name-only --diff-filter=U)
             echo "$conflicts"
             if [ "$conflicts" != '.github/workflows/build.yml' ]; then echo '::error::unexpected conflicts'; exit 1; fi
-            git checkout --theirs .github/workflows/build.yml
+            git checkout --ours .github/workflows/build.yml
             git add -f .github/workflows/build.yml
             git commit --no-edit -m 'Merge 5.10bpf BPF backport onto R15 android10'
           fi
