@@ -99,6 +99,24 @@ jobs:
           fi
           git commit -m 'Merge 5.10bpf BPF backport onto R15 android10 (squash)'
           git log -3 --oneline
+          # Fix semantic merge conflict: include/net/sock.h got sk_pacing_shift twice
+          # (android10's commented 5.10-style member + 5.10bpf's plain 4.14-style one).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('include/net/sock.h')
+          lines = p.read_text().splitlines(True)
+          dup = "\tu8\t\t\tsk_pacing_shift;\n"
+          seen = False
+          out = []
+          for line in lines:
+              if line == dup:
+                  if seen:
+                      continue
+                  seen = True
+              out.append(line)
+          p.write_text("".join(out))
+          PY
+          grep -n 'sk_pacing_shift' include/net/sock.h
           rm -f android/abi_gki_protected_exports_* || true
           touch .scmversion
           sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
