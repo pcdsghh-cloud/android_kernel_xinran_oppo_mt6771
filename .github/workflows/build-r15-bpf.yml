@@ -106,14 +106,7 @@ jobs:
           p = Path('include/net/sock.h')
           lines = p.read_text().splitlines(True)
           dup = "\tu8\t\t\tsk_pacing_shift;\n"
-          seen = False
-          out = []
-          for line in lines:
-              if line == dup:
-                  if seen:
-                      continue
-                  seen = True
-              out.append(line)
+          out = [line for line in lines if line != dup]
           p.write_text("".join(out))
           PY
           grep -n 'sk_pacing_shift' include/net/sock.h
