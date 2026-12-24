@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           ref: android11
 
       - name: Merge 5.10bpf into android10 (R15)
@@ -20,7 +20,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git remote add upstream https://github.com/Winkmoon/android_kernel_xinran_oppo_mt6771.git
-          git fetch --shallow-since=2026-11-01 upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
+          git fetch upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
           git checkout -B r15-bpf upstream/android10
           if git merge --no-edit -m 'Merge 5.10bpf BPF backport onto R15 android10' upstream/5.10bpf; then
             echo 'merge clean'
