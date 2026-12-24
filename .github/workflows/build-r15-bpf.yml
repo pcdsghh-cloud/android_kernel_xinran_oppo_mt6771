@@ -142,6 +142,18 @@ jobs:
               p.write_text(s); print('patch: MODULE_IMPORT_NS fallback added')
           else:
               print('patch: init.c marker not found')
+          p = Path('drivers/kernelsu/feature/sucompat.c')
+          s = p.read_text()
+          if '#include <linux/pgtable.h>' in s:
+              p.write_text(s.replace('#include <linux/pgtable.h>', '#include <asm/pgtable.h>', 1)); print('patch: sucompat pgtable include')
+          p = Path('drivers/kernelsu/sulog/event.c')
+          s = p.read_text()
+          if '#include <linux/minmax.h>' in s:
+              p.write_text(s.replace('#include <linux/minmax.h>', '#include <linux/kernel.h>', 1)); print('patch: event minmax include')
+          p = Path('drivers/kernelsu/infra/su_mount_ns.c')
+          s = p.read_text()
+          if '#include <uapi/linux/mount.h>' in s:
+              p.write_text(s.replace('#include <uapi/linux/mount.h>\n', '', 1)); print('patch: su_mount_ns mount include removed')
           PY
 
       
