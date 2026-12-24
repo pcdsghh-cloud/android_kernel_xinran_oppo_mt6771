@@ -15,6 +15,7 @@ on:
           - android11
           - flyme
           - 5.10bpf
+          - bootable-android16-gsi-btf-dd1f5b0c
       kernel_suffix:
         description: '内核后缀(留空默认,开头别加连字符)'
         required: false
