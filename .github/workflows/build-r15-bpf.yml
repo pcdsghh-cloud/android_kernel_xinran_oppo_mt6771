@@ -1,0 +1,206 @@
+name: R15 BPF 构建 (android10 + 5.10bpf)
+env:
+  TZ: Asia/Shanghai
+  KERNEL_VERSION: '4.14'
+  KERNEL_NAME: 'ran'
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_suffix:
+        description: '内核后缀(留空默认,开头别加连字符)'
+        required: false
+        type: string
+        default: bpf
+      integrate_ksu:
+        description: '集成 rksu KernelSU（测试用，可关闭）'
+        required: false
+        type: boolean
+        default: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 最大化建筑空间
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          swap-size-mb: 8192
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+      
+      - name: 缓存 LLVM 工具链
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: llvm-23.1.5-${{ runner.os }}
+
+      - name: 安装配置环境依赖
+        run: |
+          sudo apt update -y
+          sudo apt install -y \
+            build-essential \
+            flex bison \
+            dwarves \
+            libssl-dev \
+            libelf-dev \
+            bc \
+            python3 \
+            python-is-python3 \
+            make \
+            cmake \
+            zip \
+            curl \
+            wget \
+            gnupg \
+            gcc-multilib \
+            g++-multilib \
+            ccache \
+            rsync \
+            binutils-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabihf
+          lscpu
+          if [ ! -d clang ]; then
+            wget -O LLVM-23.1.5-Linux-X64.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-Linux-X64.tar.xz
+            tar -xvaf LLVM-23.1.5-Linux-X64.tar.xz
+            mv LLVM-23.1.5-Linux-X64 clang
+            rm -rf ./LLVM-23.1.5-Linux-X64.tar.xz
+          else
+            echo "命中 LLVM 缓存，跳过下载"
+          fi
+          echo "CLANG_PATH=$(pwd)/clang" >> $GITHUB_ENV
+          echo "PATH=$(pwd)/clang/bin:$PATH" >> $GITHUB_ENV
+      - name: 检出仓库（完整历史，用于合并）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: kernel_workspace/common
+
+      - name: 合并 android10(R15) + 5.10bpf BPF
+        run: |
+          cd kernel_workspace/common
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/Winkmoon/android_kernel_xinran_oppo_mt6771.git
+          git fetch upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
+          git checkout -B r15-bpf upstream/android10
+          if git merge --squash upstream/5.10bpf; then
+            echo 'squash merge clean'
+          else
+            echo 'conflicted files:'
+            conflicts=$(git diff --name-only --diff-filter=U)
+            echo "$conflicts"
+            if [ "$conflicts" != '.github/workflows/build.yml' ]; then echo '::error::unexpected conflicts'; exit 1; fi
+            git checkout --ours .github/workflows/build.yml
+            git add -f .github/workflows/build.yml
+          fi
+          git commit -m 'Merge 5.10bpf BPF backport onto R15 android10 (squash)'
+          git log -3 --oneline
+          rm -f android/abi_gki_protected_exports_* || true
+          touch .scmversion
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
+      
+      - name: 集成rksu
+        if: ${{ inputs.integrate_ksu }}
+        id: ksu_version
+        run: |
+          cd kernel_workspace/common
+          curl -LSs "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" | bash -s main
+          echo "CONFIG_KSU=y" >> ./arch/arm64/configs/oppo6771_defconfig
+          echo "CONFIG_KSU_TOOLKIT_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
+          # echo "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
+
+      
+      - name: 添加制作名称
+        run: |
+          cd kernel_workspace/common
+          suffix="${{ inputs.kernel_suffix }}"
+          if [ -n "$suffix" ]; then
+            # The defconfig has no CONFIG_LOCALVERSION line at all, so the old
+            # sed never matched anything and the suffix was silently dropped.
+            # Append the setting instead; CONFIG_LOCALVERSION_AUTO is already
+            # disabled in the defconfig, so no git describe suffix is added.
+            sed -i '/^CONFIG_LOCALVERSION=/d' ./arch/arm64/configs/oppo6771_defconfig
+            echo "CONFIG_LOCALVERSION=\"-$suffix\"" >> ./arch/arm64/configs/oppo6771_defconfig
+            echo "内核后缀: -$suffix"
+            grep -n 'CONFIG_LOCALVERSION' ./arch/arm64/configs/oppo6771_defconfig
+          else
+            echo "未设置内核后缀，使用默认版本号"
+          fi
+          # This phone's Trustonic TEE firmware is 410a.  5.10bpf defconfig defaults to
+          # CONFIG_TRUSTONIC_TEE_VERSION=500 (gud/500 driver) which hangs at nq_boot_tee.
+          sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
+          grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
+      
+      - name: 缓存 ccache 编译产物
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: 缓存编译输出目录 out/
+        uses: actions/cache@v4
+        with:
+          path: kernel_workspace/common/out
+          key: out-${{ github.sha }}
+          restore-keys: |
+            out-
+
+      - name: 清掉缓存带进来的旧成品（保留 .o 目标文件）
+        run: |
+          # out/ 缓存是为了复用编译好的 .o，但里面会带着上一次的 vmlinux / Image；
+          # 如果这次构建失败，打包步骤就会把这个旧 Image 当成新内核打进去。
+          rm -f kernel_workspace/common/out/vmlinux \
+                kernel_workspace/common/out/arch/arm64/boot/Image \
+                kernel_workspace/common/out/arch/arm64/boot/Image.gz \
+                kernel_workspace/common/out/arch/arm64/boot/Image.lz4 \
+                kernel_workspace/common/out/System.map \
+                kernel_workspace/common/out/arch/arm64/boot/System.map
+          echo "残余成品（应为空）:"; ls -l kernel_workspace/common/out/vmlinux kernel_workspace/common/out/arch/arm64/boot/Image 2>&1 || true
+
+      - name: 构建内核
+        run: |
+          cd kernel_workspace/common
+          export PATH=$CLANG_PATH/bin:$PATH
+          export CCACHE_DIR=$HOME/.ccache
+          export CCACHE_MAXSIZE=2G
+          export CCACHE_COMPRESS=true
+          export KBUILD_BUILD_USER=XinRan♡
+          export KBUILD_BUILD_HOST=Bai
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 oppo6771_defconfig
+          ## scripts/config --file out/.config -e LTO_CLANG -d LTO_NONE -e LTO_CLANG_THIN -d LTO_CLANG_FULL -e THINLTO
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 -j32
+          for f in out/vmlinux out/arch/arm64/boot/Image; do
+            if [ ! -s "$f" ]; then
+              echo "::error::构建产物缺失: $f —— 本次编译失败"
+              exit 1
+            fi
+          done
+          ls -l out/vmlinux out/arch/arm64/boot/Image
+          sha256sum out/arch/arm64/boot/Image
+          echo "内核构建成功 ✓"
+      
+      - name: 克隆 AnyKernel3 并打包
+        run: |
+          cd kernel_workspace
+          cd common
+          git clone https://github.com/Winkmoon/AnyKernel3 --depth=1
+          rm -rf ./AnyKernel3/.git
+          cd AnyKernel3
+          test -s ../out/arch/arm64/boot/Image || { echo "::error::out/ 未检测到Image，拒绝打包"; exit 1; }
+          cp ../out/arch/arm64/boot/Image ./Image
+          ls -l ./Image
+          sha256sum ./Image
+          zip -r "../AnyKernel3-oppo6771-r15-bpf.zip" ./*
+      
+      - name: 上传 ZIP 工件
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel_r15-bpf-ak3
+          path: ${{ github.workspace }}/kernel_workspace/common/*.zip
+
