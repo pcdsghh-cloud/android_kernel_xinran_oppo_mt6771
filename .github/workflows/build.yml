@@ -121,6 +121,10 @@ jobs:
           else
             echo "未设置内核后缀，使用默认版本号"
           fi
+          # This phone's Trustonic TEE firmware is 410a.  5.10bpf defconfig defaults to
+          # CONFIG_TRUSTONIC_TEE_VERSION=500 (gud/500 driver) which hangs at nq_boot_tee.
+          sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
+          grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
       
       - name: 缓存 ccache 编译产物
         uses: actions/cache@v4
