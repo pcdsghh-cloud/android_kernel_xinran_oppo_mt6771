@@ -22,7 +22,7 @@ jobs:
           git remote add upstream https://github.com/Winkmoon/android_kernel_xinran_oppo_mt6771.git
           git fetch upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
           git checkout -B r15-bpf upstream/android10
-          if git merge --no-edit -m 'Merge 5.10bpf BPF backport onto R15 android10' upstream/5.10bpf; then
+          if git merge --squash upstream/5.10bpf; then
             echo 'merge clean'
           else
             echo 'conflicted files:'
@@ -31,8 +31,8 @@ jobs:
             if [ "$conflicts" != '.github/workflows/build.yml' ]; then echo '::error::unexpected conflicts'; exit 1; fi
             git checkout --ours .github/workflows/build.yml
             git add -f .github/workflows/build.yml
-            git commit --no-edit -m 'Merge 5.10bpf BPF backport onto R15 android10'
           fi
+          git commit -m 'Merge 5.10bpf BPF backport onto R15 android10 (squash)'
           git log -4 --oneline
           git rev-parse HEAD
           git push origin HEAD:refs/heads/r15-bpf
