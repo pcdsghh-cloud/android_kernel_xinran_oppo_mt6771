@@ -1,0 +1,38 @@
+name: merge-r15-bpf
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: android11
+
+      - name: Merge 5.10bpf into android10 (R15)
+        run: |
+          set -euxo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/Winkmoon/android_kernel_xinran_oppo_mt6771.git
+          git fetch --shallow-since=2026-11-01 upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
+          git checkout -B r15-bpf upstream/android10
+          if git merge --no-edit -m 'Merge 5.10bpf BPF backport onto R15 android10' upstream/5.10bpf; then
+            echo 'merge clean'
+          else
+            echo 'conflicted files:'
+            conflicts=$(git diff --name-only --diff-filter=U)
+            echo "$conflicts"
+            if [ "$conflicts" != '.github/workflows/build.yml' ]; then echo '::error::unexpected conflicts'; exit 1; fi
+            git checkout --theirs .github/workflows/build.yml
+            git add .github/workflows/build.yml
+            git commit --no-edit -m 'Merge 5.10bpf BPF backport onto R15 android10'
+          fi
+          git log -4 --oneline
+          git rev-parse HEAD
+          git push origin HEAD:refs/heads/r15-bpf
