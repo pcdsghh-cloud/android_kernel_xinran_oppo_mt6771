@@ -123,6 +123,26 @@ jobs:
           echo "CONFIG_KSU=y" >> ./arch/arm64/configs/oppo6771_defconfig
           echo "CONFIG_KSU_TOOLKIT_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
           # echo "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
+          # --- 4.14 arm64 compatibility patches for tiann KernelSU main ---
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/kernelsu/hook/syscall_hook.h')
+          s = p.read_text()
+          old = "#elif defined(__riscv)\ntypedef long (*syscall_fn_t)(const struct pt_regs *);\n#endif"
+          new = "#elif defined(__riscv) || defined(__aarch64__)\ntypedef long (*syscall_fn_t)(const struct pt_regs *);\n#endif"
+          if old in s and '__aarch64__' not in s:
+              p.write_text(s.replace(old, new, 1)); print('patch: syscall_fn_t arm64 typedef added')
+          else:
+              print('patch: syscall_hook.h already ok/missing')
+          p = Path('drivers/kernelsu/core/init.c')
+          s = p.read_text()
+          marker = '#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)\nMODULE_IMPORT_NS('
+          if 'MODULE_IMPORT_NS' in s and '#ifndef MODULE_IMPORT_NS' not in s and marker in s:
+              s = s.replace(marker, '#ifndef MODULE_IMPORT_NS\n#define MODULE_IMPORT_NS(ns)\n#endif\n' + marker, 1)
+              p.write_text(s); print('patch: MODULE_IMPORT_NS fallback added')
+          else:
+              print('patch: init.c marker not found')
+          PY
 
       
       - name: 添加制作名称
