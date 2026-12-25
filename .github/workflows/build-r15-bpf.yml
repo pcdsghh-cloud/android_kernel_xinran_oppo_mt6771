@@ -73,18 +73,47 @@ jobs:
           fi
           echo "CLANG_PATH=$(pwd)/clang" >> $GITHUB_ENV
           echo "PATH=$(pwd)/clang/bin:$PATH" >> $GITHUB_ENV
-      - name: 检出上游仓库（固定到 BTF 可启动提交 dd1f5b0c）
+      - name: 检出仓库（完整历史，用于合并）
         uses: actions/checkout@v4
         with:
-          repository: Winkmoon/android_kernel_xinran_oppo_mt6771
-          ref: dd1f5b0c2987f348f1b8afee189131a88e53b451
-          fetch-depth: 1
+          fetch-depth: 0
           path: kernel_workspace/common
 
-      - name: 合并步骤（已跳过：直接使用固定提交）
+      - name: 合并 android10(R15) + 5.10bpf BPF
         run: |
-          echo "skip merge: building from pinned upstream commit dd1f5b0c"
-          cd kernel_workspace/common && git log -1 --oneline
+          cd kernel_workspace/common
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/Winkmoon/android_kernel_xinran_oppo_mt6771.git
+          git fetch upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
+          git checkout -B r15-bpf upstream/android10
+          if git merge --squash upstream/5.10bpf; then
+            echo 'squash merge clean'
+          else
+            echo 'conflicted files:'
+            conflicts=$(git diff --name-only --diff-filter=U)
+            echo "$conflicts"
+            if [ "$conflicts" != '.github/workflows/build.yml' ]; then echo '::error::unexpected conflicts'; exit 1; fi
+            git checkout --ours .github/workflows/build.yml
+            git add -f .github/workflows/build.yml
+          fi
+          git commit -m 'Merge 5.10bpf BPF backport onto R15 android10 (squash)'
+          git log -3 --oneline
+          # Fix semantic merge conflict: include/net/sock.h got sk_pacing_shift twice
+          # (android10's commented 5.10-style member + 5.10bpf's plain 4.14-style one).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('include/net/sock.h')
+          lines = p.read_text().splitlines(True)
+          dup = "\tu8\t\t\tsk_pacing_shift;\n"
+          out = [line for line in lines if line != dup]
+          p.write_text("".join(out))
+          PY
+          grep -n 'sk_pacing_shift' include/net/sock.h
+          rm -f android/abi_gki_protected_exports_* || true
+          touch .scmversion
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
+      
       - name: 集成官方KernelSU
         if: ${{ inputs.integrate_ksu }}
         id: ksu_version
@@ -241,6 +270,13 @@ jobs:
           echo '# CONFIG_PSTORE is not set' >> ./arch/arm64/configs/oppo6771_defconfig
           grep -n -i PSTORE ./arch/arm64/configs/oppo6771_defconfig || true
       
+      - name: 提升 BTF 类型/字符串表上限（modern pahole）
+        run: |
+          cd kernel_workspace/common
+          sed -i 's/^#define BTF_MAX_TYPE\t0x0000ffff$/#define BTF_MAX_TYPE\t0x7fffffff/' include/uapi/linux/btf.h
+          sed -i 's/^#define BTF_MAX_NAME_OFFSET\t0x0000ffff$/#define BTF_MAX_NAME_OFFSET\t0x7fffffff/' include/uapi/linux/btf.h
+          grep -n 'BTF_MAX_TYPE\|BTF_MAX_NAME_OFFSET' include/uapi/linux/btf.h
+
       - name: 缓存 ccache 编译产物
         uses: actions/cache@v4
         with:
@@ -280,8 +316,7 @@ jobs:
           export KBUILD_BUILD_HOST=Bai
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 oppo6771_defconfig
           ## scripts/config --file out/.config -e LTO_CLANG -d LTO_NONE -e LTO_CLANG_THIN -d LTO_CLANG_FULL -e THINLTO
-          set -o pipefail
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 -j32 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 -j32
           for f in out/vmlinux out/arch/arm64/boot/Image; do
             if [ ! -s "$f" ]; then
               echo "::error::构建产物缺失: $f —— 本次编译失败"
@@ -292,25 +327,6 @@ jobs:
           sha256sum out/arch/arm64/boot/Image
           echo "内核构建成功 ✓"
       
-      - name: 编译错误摘要（写入 Step Summary）
-        if: failure()
-        run: |
-          python3 - <<'PY'
-          import os, re, pathlib
-          p = pathlib.Path(os.environ.get("GITHUB_WORKSPACE", ".")) / "build.log"
-          lines = []
-          if p.exists():
-              txt = p.read_text(errors="ignore").splitlines()
-              pat = re.compile(r"error:|Error [0-9]|fatal error|undefined reference|No rule to make|warning: .*treated as error")
-              lines = [l for l in txt if pat.search(l)][-30:]
-          if not lines:
-              lines = ["(no matching error lines in build.log)"]
-          ssum = os.environ.get("GITHUB_STEP_SUMMARY")
-          with open(ssum, "a", encoding="utf-8") as f:
-              f.write("### Build errors\n\n```\n" + "\n".join(l[:400] for l in lines) + "\n```\n")
-          print("summary written:", len(lines), "lines")
-          PY
-
       - name: 克隆 AnyKernel3 并打包
         run: |
           cd kernel_workspace
