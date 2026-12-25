@@ -1,4 +1,4 @@
-dainame: R15 BPF 构建 (android10 + 5.10bpf)
+name: R15 BPF 构建 (android10 + 5.10bpf)
 env:
   TZ: Asia/Shanghai
   KERNEL_VERSION: '4.14'
