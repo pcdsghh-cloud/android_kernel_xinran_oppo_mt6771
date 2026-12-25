@@ -177,6 +177,12 @@ jobs:
           # CONFIG_TRUSTONIC_TEE_VERSION=500 (gud/500 driver) which hangs at nq_boot_tee.
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
+          # Experiment: logging. With CONFIG_PSTORE=y the MTK ram_console is not registered
+          # (#ifndef CONFIG_PSTORE register_console(&ram_console)), and pstore console records
+          # stopped updating. Disable PSTORE so ram_console console + /proc/last_kmsg work again.
+          sed -i '/PSTORE/d' ./arch/arm64/configs/oppo6771_defconfig
+          echo '# CONFIG_PSTORE is not set' >> ./arch/arm64/configs/oppo6771_defconfig
+          grep -n -i PSTORE ./arch/arm64/configs/oppo6771_defconfig || true
       
       - name: 缓存 ccache 编译产物
         uses: actions/cache@v4
