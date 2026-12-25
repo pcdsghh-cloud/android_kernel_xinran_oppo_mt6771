@@ -177,6 +177,9 @@ jobs:
           # CONFIG_TRUSTONIC_TEE_VERSION=500 (gud/500 driver) which hangs at nq_boot_tee.
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
+          # Android 17 SELinux policy needs a newer policy version than 4.14 supports (31).
+          sed -i 's/^#define POLICYDB_VERSION_MAX.*/#define POLICYDB_VERSION_MAX 34/' security/selinux/include/security.h
+          grep -n POLICYDB_VERSION_MAX security/selinux/include/security.h
           # Experiment: logging. With CONFIG_PSTORE=y the MTK ram_console is not registered
           # (#ifndef CONFIG_PSTORE register_console(&ram_console)), and pstore console records
           # stopped updating. Disable PSTORE so ram_console console + /proc/last_kmsg work again.
