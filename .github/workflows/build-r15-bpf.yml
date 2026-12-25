@@ -178,8 +178,76 @@ jobs:
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
           # Android 17 SELinux policy needs a newer policy version than 4.14 supports (31).
-          sed -i 's/^#define POLICYDB_VERSION_MAX.*/#define POLICYDB_VERSION_MAX 34/' security/selinux/include/security.h
-          grep -n POLICYDB_VERSION_MAX security/selinux/include/security.h
+          # SELinux: persuade the 4.14 policy parser to accept Android 17 policies (v32 GLBLUB,
+          # v33 compressed filename transitions, v34 cond xperms, v35 neveraudit).
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # --- 1. version constants ---
+          p = Path('security/selinux/include/security.h')
+          s = p.read_text()
+          if 'POLICYDB_VERSION_NEVERAUDIT' not in s:
+              s = s.replace('#define POLICYDB_VERSION_INFINIBAND\t\t31',
+                            '#define POLICYDB_VERSION_INFINIBAND\t\t31\n'
+                            '#define POLICYDB_VERSION_GLBLUB\t\t32\n'
+                            '#define POLICYDB_VERSION_COMP_FTRANS\t33\n'
+                            '#define POLICYDB_VERSION_COND_XPERMS\t34\n'
+                            '#define POLICYDB_VERSION_NEVERAUDIT\t35')
+              s = s.replace('#define POLICYDB_VERSION_MAX   POLICYDB_VERSION_INFINIBAND',
+                            '#define POLICYDB_VERSION_MAX   POLICYDB_VERSION_NEVERAUDIT')
+              p.write_text(s)
+              print('patch: security.h versions 32..35')
+          else:
+              print('patch: security.h already')
+
+          # --- 2. compat table entries ---
+          p = Path('security/selinux/ss/policydb.c')
+          s = p.read_text()
+          anchor = '\t{\n\t\t.version\t= POLICYDB_VERSION_INFINIBAND,\n\t\t.sym_num\t= SYM_NUM,\n\t\t.ocon_num\t= OCON_NUM,\n\t},\n};'
+          if 'POLICYDB_VERSION_NEVERAUDIT' not in s:
+              if anchor not in s:
+                  raise SystemExit('FATAL: compat table anchor missing')
+              add = ''
+              for v in ('GLBLUB', 'COMP_FTRANS', 'COND_XPERMS', 'NEVERAUDIT'):
+                  add += '\t{\n\t\t.version\t= POLICYDB_VERSION_%s,\n\t\t.sym_num\t= SYM_NUM,\n\t\t.ocon_num\t= OCON_NUM,\n\t},\n' % v
+              s = s.replace(anchor, anchor[:-3] + add + '};', 1)
+              print('patch: policydb compat entries')
+
+          # --- 3. neveraudit map (v35) ---
+          a2 = '\tif (p->policyvers >= POLICYDB_VERSION_PERMISSIVE) {\n\t\trc = ebitmap_read(&p->permissive_map, fp);\n\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n'
+          if 'neveraudit_tmp' not in s:
+              if a2 not in s:
+                  raise SystemExit('FATAL: permissive_map anchor missing')
+              s = s.replace(a2, a2 + '\n\tif (p->policyvers >= POLICYDB_VERSION_NEVERAUDIT) {\n\t\tstruct ebitmap neveraudit_tmp;\n\n\t\tebitmap_init(&neveraudit_tmp);\n\t\trc = ebitmap_read(&neveraudit_tmp, fp);\n\t\tebitmap_destroy(&neveraudit_tmp);\n\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n', 1)
+              print('patch: neveraudit map')
+
+          # --- 4. compressed filename transitions (v33) ---
+          a3 = '\tnel = le32_to_cpu(buf[0]);\n\n\tfor (i = 0; i < nel; i++) {'
+          if 'POLICYDB_VERSION_COMP_FTRANS) {' not in s:
+              if a3 not in s:
+                  raise SystemExit('FATAL: filename_trans anchor missing')
+              newf = ('\tnel = le32_to_cpu(buf[0]);\n\n'
+                      '\tif (p->policyvers >= POLICYDB_VERSION_COMP_FTRANS) {\n'
+                      '\t\tu32 ndatum, k;\n\t\tstruct ebitmap stmp;\n\n'
+                      '\t\tfor (i = 0; i < nel; i++) {\n'
+                      '\t\t\trc = next_entry(buf, fp, sizeof(u32));\n\t\t\tif (rc)\n\t\t\t\treturn rc;\n'
+                      '\t\t\tlen = le32_to_cpu(buf[0]);\n\n'
+                      '\t\t\trc = str_read(&name, GFP_KERNEL, fp, len);\n\t\t\tif (rc)\n\t\t\t\treturn rc;\n'
+                      '\t\t\tkfree(name);\n\t\t\tname = NULL;\n\n'
+                      '\t\t\trc = next_entry(buf, fp, sizeof(u32) * 3);\n\t\t\tif (rc)\n\t\t\t\treturn rc;\n'
+                      '\t\t\tndatum = le32_to_cpu(buf[2]);\n\n'
+                      '\t\t\tfor (k = 0; k < ndatum; k++) {\n'
+                      '\t\t\t\tebitmap_init(&stmp);\n'
+                      '\t\t\t\trc = ebitmap_read(&stmp, fp);\n'
+                      '\t\t\t\tebitmap_destroy(&stmp);\n\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n'
+                      '\t\t\t\trc = next_entry(buf, fp, sizeof(u32));\n\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n'
+                      '\t\t\t}\n\t\t}\n\t\treturn 0;\n\t}\n\n'
+                      '\tfor (i = 0; i < nel; i++) {')
+              s = s.replace(a3, newf, 1)
+              print('patch: compressed filename transitions (discarded)')
+          p.write_text(s)
+          print('selinux patch done')
+          PY
           # Force a panic on kernel restart so the dmesg is stored in pstore (panic path works).
           python3 - <<'PY'
           from pathlib import Path
