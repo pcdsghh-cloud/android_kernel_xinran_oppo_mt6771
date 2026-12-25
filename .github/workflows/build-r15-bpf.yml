@@ -1,4 +1,4 @@
-name: R15 BPF 构建 (android10 + 5.10bpf)
+youname: R15 BPF 构建 (android10 + 5.10bpf)
 env:
   TZ: Asia/Shanghai
   KERNEL_VERSION: '4.14'
@@ -188,7 +188,7 @@ jobs:
           if 'kmsg_dump(KMSG_DUMP_PANIC)' not in s:
               if '#include <linux/kmsg_dump.h>' not in s:
                   s = s.replace('#include <linux/suspend.h>', '#include <linux/suspend.h>\n#include <linux/kmsg_dump.h>', 1)
-              s = s.replace('\tkernel_restart_prepare(cmd);\n', '\tkernel_restart_prepare(cmd);\n\tkmsg_dump(KMSG_DUMP_PANIC);\n', 1)
+              s = s.replace('\tkernel_restart_prepare(cmd);\n', '\tkmsg_dump(KMSG_DUMP_PANIC);\n\tkernel_restart_prepare(cmd);\n', 1)
               p.write_text(s)
               print('patch: kmsg_dump on kernel_restart')
           else:
