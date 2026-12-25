@@ -280,7 +280,8 @@ jobs:
           export KBUILD_BUILD_HOST=Bai
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 oppo6771_defconfig
           ## scripts/config --file out/.config -e LTO_CLANG -d LTO_NONE -e LTO_CLANG_THIN -d LTO_CLANG_FULL -e THINLTO
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 -j32
+          set -o pipefail
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" HOSTCC="ccache clang" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip O=out KCFLAGS=-Wno-error TARGET_PRODUCT=full_oppo6771 -j32 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           for f in out/vmlinux out/arch/arm64/boot/Image; do
             if [ ! -s "$f" ]; then
               echo "::error::构建产物缺失: $f —— 本次编译失败"
@@ -291,6 +292,25 @@ jobs:
           sha256sum out/arch/arm64/boot/Image
           echo "内核构建成功 ✓"
       
+      - name: 编译错误摘要（写入 Step Summary）
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          p = pathlib.Path(os.environ.get("GITHUB_WORKSPACE", ".")) / "build.log"
+          lines = []
+          if p.exists():
+              txt = p.read_text(errors="ignore").splitlines()
+              pat = re.compile(r"error:|Error [0-9]|fatal error|undefined reference|No rule to make|warning: .*treated as error")
+              lines = [l for l in txt if pat.search(l)][-30:]
+          if not lines:
+              lines = ["(no matching error lines in build.log)"]
+          ssum = os.environ.get("GITHUB_STEP_SUMMARY")
+          with open(ssum, "a", encoding="utf-8") as f:
+              f.write("### Build errors\n\n```\n" + "\n".join(l[:400] for l in lines) + "\n```\n")
+          print("summary written:", len(lines), "lines")
+          PY
+
       - name: 克隆 AnyKernel3 并打包
         run: |
           cd kernel_workspace
