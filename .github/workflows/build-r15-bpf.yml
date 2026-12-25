@@ -180,6 +180,20 @@ jobs:
           # Android 17 SELinux policy needs a newer policy version than 4.14 supports (31).
           sed -i 's/^#define POLICYDB_VERSION_MAX.*/#define POLICYDB_VERSION_MAX 34/' security/selinux/include/security.h
           grep -n POLICYDB_VERSION_MAX security/selinux/include/security.h
+          # Save dmesg into pstore on every clean reboot, so init-fatal reboots keep logs.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/reboot.c')
+          s = p.read_text()
+          if 'kmsg_dump(KMSG_DUMP_PANIC)' not in s:
+              if '#include <linux/kmsg_dump.h>' not in s:
+                  s = s.replace('#include <linux/suspend.h>', '#include <linux/suspend.h>\n#include <linux/kmsg_dump.h>', 1)
+              s = s.replace('\tkernel_restart_prepare(cmd);\n', '\tkernel_restart_prepare(cmd);\n\tkmsg_dump(KMSG_DUMP_PANIC);\n', 1)
+              p.write_text(s)
+              print('patch: kmsg_dump on kernel_restart')
+          else:
+              print('patch: kmsg_dump already present')
+          PY
           # Experiment: logging. With CONFIG_PSTORE=y the MTK ram_console is not registered
           # (#ifndef CONFIG_PSTORE register_console(&ram_console)), and pstore console records
           # stopped updating. Disable PSTORE so ram_console console + /proc/last_kmsg work again.
