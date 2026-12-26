@@ -241,58 +241,35 @@ jobs:
           echo '# CONFIG_PSTORE is not set' >> ./arch/arm64/configs/oppo6771_defconfig
           grep -n -i PSTORE ./arch/arm64/configs/oppo6771_defconfig || true
       
-      - name: BTF kinds 16-19 回移（Android 17 需要）
+      - name: BTF kinds 16-19 鍥炵Щ锛圓ndroid 17 闇€瑕侊級
         run: |
           cd kernel_workspace/common
           cat > /tmp/btf_a17_patch.py <<'PYEOF'
           #!/usr/bin/env python3
-          """Backport BTF kinds 14..19 and the modern BTF size limits into the
-          android_kernel_xinran_oppo_mt6771 tree (Linux 4.14, branch r15-5.10bpf).
+          """Backport BTF kinds 16..19 onto the dd1f5b0c A16-bootable tree.
 
-          Why
-          ---
-          Android 13+ userspace (libbpf / NetBpfLoad) hands BPF objects to the kernel
-          with BTF built by a modern pahole.  Two independent things stop a 4.14 kernel
-          from accepting them:
+          dd1f5b0c already widened BTF_MAX_TYPE / BTF_MAX_NAME_OFFSET to 0x7fffffff,
+          so those two replacements are skipped when already applied.  The rest
+          (kind mask 0x0f->0x1f, kinds 16..19, ops) is identical to
+          patch_kernel_414_a17_bpf.py, whose anchors match this tree too.
 
-            1. include/uapi/linux/btf.h clamps type ids and string offsets to 16 bits
-               (BTF_MAX_TYPE / BTF_MAX_NAME_OFFSET = 0xffff).  A modern object exceeds
-               that and the whole BTF is rejected.
-            2. BTF_INFO_KIND() masks the kind with 0x0f (4 bits), so kinds >= 16 cannot
-               even be represented.  Android 16/17 objects use FLOAT(16), DECL_TAG(17),
-               TYPE_TAG(18) and ENUM64(19).
-
-          This tree already carries VAR(14) and DATASEC(15) plus var_ops/datasec_ops, so
-          only the missing half is added here.
-
-          Adapted from
-          ------------
-          gaozhenyang56-blip/wayne-hyperos4 :: tools/patch_kernel_419_a17_bpf.py
-          (the tagged state `bootable-android16-gsi-btf`), retargeted at this tree's
-          actual source strings and restricted to the BTF parts.  Their wayne-specific
-          15W charge cap and NFLOG makefile hacks are deliberately NOT included.
-
-          NOT COMPILE-TESTED.  Run it in CI; every replacement asserts on an exact
-          source string and exits non-zero when a pattern is absent, so a mismatch
-          fails loudly instead of producing a half-patched tree.
-
-          Usage
-          -----
-              python3 tools/patch_kernel_414_a17_bpf.py <kernel_src_dir>
+          Run inside CI: every replacement asserts on an exact source string and
+          exits non-zero when a pattern is absent, so a mismatch fails loudly.
           """
 
           import pathlib
           import sys
 
 
-          def rep(src: str, old: str, new: str, what: str) -> str:
-              if old not in src:
-                  raise SystemExit(f"[FAIL] pattern not found: {what}\n  expected: {old!r}")
-              return src.replace(old, new, 1)
+          def rep(src: str, old: str, new: str, what: str, optional: bool = False) -> str:
+              if old in src:
+                  return src.replace(old, new, 1)
+              if optional:
+                  print(f"[skip] {what}: already applied")
+                  return src
+              raise SystemExit(f"[FAIL] pattern not found: {what}\n  expected: {old!r}")
 
 
-          # BTF_KIND_DECL_TAG and BTF_KIND_ENUM64 records.  struct btf_var and
-          # struct btf_var_secinfo are already present in this tree.
           EXTRA_STRUCTS = """struct btf_decl_tag {
           \t__s32\tcomponent_idx;
           };
@@ -304,9 +281,6 @@ jobs:
           };
           #endif /* _UAPI__LINUX_BTF_H__ */"""
 
-          # Kind implementations.  FLOAT and TYPE_TAG carry no extra metadata, DECL_TAG
-          # carries one struct btf_decl_tag, ENUM64 carries one struct btf_enum64 per
-          # member.  FLOAT/TYPE_TAG return 0 like upstream does.
           EXTRA_OPS = """static s32 btf_float_check_meta(struct btf_verifier_env *env,
           \t\t\t\tconst struct btf_type *t,
           \t\t\t\tu32 meta_left)
@@ -406,14 +380,10 @@ jobs:
               p = root / "include/uapi/linux/btf.h"
               s = p.read_text(encoding="utf-8")
 
-              s = rep(s,
-                      "#define BTF_MAX_TYPE\t0x0000ffff",
-                      "#define BTF_MAX_TYPE\t0x7fffffff",
-                      "BTF_MAX_TYPE")
-              s = rep(s,
-                      "#define BTF_MAX_NAME_OFFSET\t0x0000ffff",
-                      "#define BTF_MAX_NAME_OFFSET\t0x7fffffff",
-                      "BTF_MAX_NAME_OFFSET")
+              s = rep(s, "#define BTF_MAX_TYPE\t0x0000ffff",
+                      "#define BTF_MAX_TYPE\t0x7fffffff", "BTF_MAX_TYPE", optional=True)
+              s = rep(s, "#define BTF_MAX_NAME_OFFSET\t0x0000ffff",
+                      "#define BTF_MAX_NAME_OFFSET\t0x7fffffff", "BTF_MAX_NAME_OFFSET", optional=True)
 
               s = rep(s,
                       "#define BTF_INFO_KIND(info)\t(((info) >> 24) & 0x0f)",
@@ -429,15 +399,13 @@ jobs:
                       "#define BTF_KIND_TYPE_TAG\t18\t/* Type Tag\t*/\n"
                       "#define BTF_KIND_ENUM64\t\t19\t/* Enumeration up to 64-bit */\n"
                       "#define BTF_KIND_MAX\t\tBTF_KIND_ENUM64\n",
-                      "BTF_KIND_MAX block (NR_BTF_KINDS follows it automatically)")
+                      "BTF_KIND_MAX block")
 
               s = rep(s,
                       "#endif /* _UAPI__LINUX_BTF_H__ */",
                       EXTRA_STRUCTS,
                       "btf.h end guard")
 
-              # newline="\n" keeps LF on every host, so the resulting tree stays
-              # byte-identical to the C sources in git.
               p.write_text(s, encoding="utf-8", newline="\n")
               print("[ok] include/uapi/linux/btf.h")
 
@@ -469,8 +437,6 @@ jobs:
                       "\t[BTF_KIND_ENUM64] = &enum64_ops,\n};",
                       "kind_ops initialiser list")
 
-              # newline="\n" keeps LF on every host, so the resulting tree stays
-              # byte-identical to the C sources in git.
               p.write_text(s, encoding="utf-8", newline="\n")
               print("[ok] kernel/bpf/btf.c")
 
@@ -483,7 +449,7 @@ jobs:
                   raise SystemExit(f"not a kernel tree: {root}")
               patch_btf_h(root)
               patch_btf_c(root)
-              print("done: BTF kinds 14..19 + 32-bit type id / string offset limits")
+              print("done: BTF kinds 16..19 (limits already widened in dd1f5b0c)")
 
 
           if __name__ == "__main__":
