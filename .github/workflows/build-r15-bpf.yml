@@ -135,9 +135,23 @@ jobs:
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
 
-      - name: SELinux policy 版本回移（Android 17）+ 强制 panic 日志
+      - name: 合并 sock.h 去重 + SELinux/BTF/panic 补丁
         run: |
           cd kernel_workspace/common
+          # Fix semantic merge conflict: include/net/sock.h got sk_pacing_shift twice
+          # (android10's commented 5.10-style member + 5.10bpf's plain 4.14-style one).
+          # Drop only the exact-match line so the commented declaration survives.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('include/net/sock.h')
+          lines = p.read_text().splitlines(True)
+          dup = "\tu8\t\t\tsk_pacing_shift;\n"
+          out = [line for line in lines if line != dup]
+          p.write_text("".join(out))
+          print('patch: sk_pacing_shift deduped')
+          PY
+          grep -n 'sk_pacing_shift' include/net/sock.h || true
+
           # Android 17 SELinux policy needs a newer policy version than 4.14 supports (31).
           # SELinux: persuade the 4.14 policy parser to accept Android 17 policies (v32 GLBLUB,
           # v33 compressed filename transitions, v34 cond xperms, v35 neveraudit).
