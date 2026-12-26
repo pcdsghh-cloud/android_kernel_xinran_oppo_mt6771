@@ -131,12 +131,255 @@ jobs:
       - name: 添加制作名称
         run: |
           echo "skip: pure upstream branch (no TEE/SELinux patches)"
-      - name: 提升 BTF 类型/字符串表上限（modern pahole）
+      - name: BTF 上限与 kinds 16-19 回移（Android 17 需要）
         run: |
-          echo "skip: pure upstream branch"
-      - name: BTF kinds 16-19 回移（FLOAT/DECL_TAG/TYPE_TAG/ENUM64）
-        run: |
-          echo "skip: pure upstream branch"
+          cd kernel_workspace/common
+          cat > /tmp/btf_a17_patch.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Backport BTF kinds 14..19 and the modern BTF size limits into the
+          android_kernel_xinran_oppo_mt6771 tree (Linux 4.14, branch r15-5.10bpf).
+
+          Why
+          ---
+          Android 13+ userspace (libbpf / NetBpfLoad) hands BPF objects to the kernel
+          with BTF built by a modern pahole.  Two independent things stop a 4.14 kernel
+          from accepting them:
+
+            1. include/uapi/linux/btf.h clamps type ids and string offsets to 16 bits
+               (BTF_MAX_TYPE / BTF_MAX_NAME_OFFSET = 0xffff).  A modern object exceeds
+               that and the whole BTF is rejected.
+            2. BTF_INFO_KIND() masks the kind with 0x0f (4 bits), so kinds >= 16 cannot
+               even be represented.  Android 16/17 objects use FLOAT(16), DECL_TAG(17),
+               TYPE_TAG(18) and ENUM64(19).
+
+          This tree already carries VAR(14) and DATASEC(15) plus var_ops/datasec_ops, so
+          only the missing half is added here.
+
+          Adapted from
+          ------------
+          gaozhenyang56-blip/wayne-hyperos4 :: tools/patch_kernel_419_a17_bpf.py
+          (the tagged state `bootable-android16-gsi-btf`), retargeted at this tree's
+          actual source strings and restricted to the BTF parts.  Their wayne-specific
+          15W charge cap and NFLOG makefile hacks are deliberately NOT included.
+
+          NOT COMPILE-TESTED.  Run it in CI; every replacement asserts on an exact
+          source string and exits non-zero when a pattern is absent, so a mismatch
+          fails loudly instead of producing a half-patched tree.
+
+          Usage
+          -----
+              python3 tools/patch_kernel_414_a17_bpf.py <kernel_src_dir>
+          """
+
+          import pathlib
+          import sys
+
+
+          def rep(src: str, old: str, new: str, what: str) -> str:
+              if old not in src:
+                  raise SystemExit(f"[FAIL] pattern not found: {what}\n  expected: {old!r}")
+              return src.replace(old, new, 1)
+
+
+          # BTF_KIND_DECL_TAG and BTF_KIND_ENUM64 records.  struct btf_var and
+          # struct btf_var_secinfo are already present in this tree.
+          EXTRA_STRUCTS = """struct btf_decl_tag {
+          \t__s32\tcomponent_idx;
+          };
+
+          struct btf_enum64 {
+          \t__u32\tname_off;
+          \t__u32\tval_lo32;
+          \t__u32\tval_hi32;
+          };
+          #endif /* _UAPI__LINUX_BTF_H__ */"""
+
+          # Kind implementations.  FLOAT and TYPE_TAG carry no extra metadata, DECL_TAG
+          # carries one struct btf_decl_tag, ENUM64 carries one struct btf_enum64 per
+          # member.  FLOAT/TYPE_TAG return 0 like upstream does.
+          EXTRA_OPS = """static s32 btf_float_check_meta(struct btf_verifier_env *env,
+          \t\t\t\tconst struct btf_type *t,
+          \t\t\t\tu32 meta_left)
+          {
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid float vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn 0;
+          }
+
+          static struct btf_kind_operations float_ops = {
+          \t.check_meta = btf_float_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.seq_show = btf_df_seq_show,
+          };
+
+          static s32 btf_decl_tag_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t   const struct btf_type *t,
+          \t\t\t\t   u32 meta_left)
+          {
+          \tu32 meta_needed = sizeof(struct btf_decl_tag);
+          \tif (meta_left < meta_needed) {
+          \t\tbtf_verifier_log_basic(env, t, "meta_left:%u meta_needed:%u",
+          \t\t\t\t       meta_left, meta_needed);
+          \t\treturn -EINVAL;
+          \t}
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid decl_tag vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn meta_needed;
+          }
+
+          static struct btf_kind_operations decl_tag_ops = {
+          \t.check_meta = btf_decl_tag_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.seq_show = btf_df_seq_show,
+          };
+
+          static s32 btf_type_tag_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t   const struct btf_type *t,
+          \t\t\t\t   u32 meta_left)
+          {
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid type_tag vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn 0;
+          }
+
+          static struct btf_kind_operations type_tag_ops = {
+          \t.check_meta = btf_type_tag_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.seq_show = btf_df_seq_show,
+          };
+
+          static s32 btf_enum64_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t const struct btf_type *t,
+          \t\t\t\t u32 meta_left)
+          {
+          \tu32 meta_needed = btf_type_vlen(t) * sizeof(struct btf_enum64);
+          \tif (meta_left < meta_needed) {
+          \t\tbtf_verifier_log_basic(env, t, "meta_left:%u meta_needed:%u",
+          \t\t\t\t       meta_left, meta_needed);
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn meta_needed;
+          }
+
+          static struct btf_kind_operations enum64_ops = {
+          \t.check_meta = btf_enum64_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.seq_show = btf_df_seq_show,
+          };
+
+          static const struct btf_kind_operations * const kind_ops[NR_BTF_KINDS] = {"""
+
+
+          def patch_btf_h(root: pathlib.Path) -> None:
+              p = root / "include/uapi/linux/btf.h"
+              s = p.read_text(encoding="utf-8")
+
+              s = rep(s,
+                      "#define BTF_MAX_TYPE\t0x0000ffff",
+                      "#define BTF_MAX_TYPE\t0x7fffffff",
+                      "BTF_MAX_TYPE")
+              s = rep(s,
+                      "#define BTF_MAX_NAME_OFFSET\t0x0000ffff",
+                      "#define BTF_MAX_NAME_OFFSET\t0x7fffffff",
+                      "BTF_MAX_NAME_OFFSET")
+
+              s = rep(s,
+                      "#define BTF_INFO_KIND(info)\t(((info) >> 24) & 0x0f)",
+                      "#define BTF_INFO_KIND(info)\t(((info) >> 24) & 0x1f)",
+                      "BTF_INFO_KIND mask 0x0f -> 0x1f")
+
+              s = rep(s,
+                      "#define BTF_KIND_DATASEC\t15\t/* Section\t*/\n"
+                      "#define BTF_KIND_MAX\t\tBTF_KIND_DATASEC\n",
+                      "#define BTF_KIND_DATASEC\t15\t/* Section\t*/\n"
+                      "#define BTF_KIND_FLOAT\t\t16\t/* Floating point\t*/\n"
+                      "#define BTF_KIND_DECL_TAG\t17\t/* Decl Tag\t*/\n"
+                      "#define BTF_KIND_TYPE_TAG\t18\t/* Type Tag\t*/\n"
+                      "#define BTF_KIND_ENUM64\t\t19\t/* Enumeration up to 64-bit */\n"
+                      "#define BTF_KIND_MAX\t\tBTF_KIND_ENUM64\n",
+                      "BTF_KIND_MAX block (NR_BTF_KINDS follows it automatically)")
+
+              s = rep(s,
+                      "#endif /* _UAPI__LINUX_BTF_H__ */",
+                      EXTRA_STRUCTS,
+                      "btf.h end guard")
+
+              # newline="\n" keeps LF on every host, so the resulting tree stays
+              # byte-identical to the C sources in git.
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("[ok] include/uapi/linux/btf.h")
+
+
+          def patch_btf_c(root: pathlib.Path) -> None:
+              p = root / "kernel/bpf/btf.c"
+              s = p.read_text(encoding="utf-8")
+
+              s = rep(s,
+                      '\t[BTF_KIND_DATASEC]\t= "DATASEC",\n};',
+                      '\t[BTF_KIND_DATASEC]\t= "DATASEC",\n'
+                      '\t[BTF_KIND_FLOAT]\t= "FLOAT",\n'
+                      '\t[BTF_KIND_DECL_TAG]\t= "DECL_TAG",\n'
+                      '\t[BTF_KIND_TYPE_TAG]\t= "TYPE_TAG",\n'
+                      '\t[BTF_KIND_ENUM64]\t= "ENUM64",\n};',
+                      "btf_kind_str table")
+
+              s = rep(s,
+                      "static const struct btf_kind_operations * const kind_ops[NR_BTF_KINDS] = {",
+                      EXTRA_OPS,
+                      "kind_ops definition")
+
+              s = rep(s,
+                      "\t[BTF_KIND_DATASEC] = &datasec_ops,\n};",
+                      "\t[BTF_KIND_DATASEC] = &datasec_ops,\n"
+                      "\t[BTF_KIND_FLOAT] = &float_ops,\n"
+                      "\t[BTF_KIND_DECL_TAG] = &decl_tag_ops,\n"
+                      "\t[BTF_KIND_TYPE_TAG] = &type_tag_ops,\n"
+                      "\t[BTF_KIND_ENUM64] = &enum64_ops,\n};",
+                      "kind_ops initialiser list")
+
+              # newline="\n" keeps LF on every host, so the resulting tree stays
+              # byte-identical to the C sources in git.
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("[ok] kernel/bpf/btf.c")
+
+
+          def main() -> None:
+              if len(sys.argv) != 2:
+                  raise SystemExit(f"usage: {sys.argv[0]} <kernel_src_dir>")
+              root = pathlib.Path(sys.argv[1])
+              if not (root / "include/uapi/linux/btf.h").is_file():
+                  raise SystemExit(f"not a kernel tree: {root}")
+              patch_btf_h(root)
+              patch_btf_c(root)
+              print("done: BTF kinds 14..19 + 32-bit type id / string offset limits")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 /tmp/btf_a17_patch.py .
       - name: 缓存 ccache 编译产物
         uses: actions/cache@v4
         with:
@@ -224,3 +467,4 @@ jobs:
         with:
           name: Kernel_r15-bpf-ak3
           path: ${{ github.workspace }}/kernel_workspace/common/*.zip
+
