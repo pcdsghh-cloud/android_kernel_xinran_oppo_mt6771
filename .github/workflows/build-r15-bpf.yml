@@ -209,13 +209,13 @@ jobs:
           \treturn 0;
           }
 
-          static struct btf_kind_operations float_ops = {
+          static const struct btf_kind_operations float_ops = {
           \t.check_meta = btf_float_check_meta,
           \t.resolve = btf_df_resolve,
           \t.check_member = btf_df_check_member,
           \t.check_kflag_member = btf_df_check_kflag_member,
           \t.log_details = btf_ref_type_log,
-          \t.seq_show = btf_df_seq_show,
+          \t.show = btf_df_show,
           };
 
           static s32 btf_decl_tag_check_meta(struct btf_verifier_env *env,
@@ -236,13 +236,13 @@ jobs:
           \treturn meta_needed;
           }
 
-          static struct btf_kind_operations decl_tag_ops = {
+          static const struct btf_kind_operations decl_tag_ops = {
           \t.check_meta = btf_decl_tag_check_meta,
           \t.resolve = btf_df_resolve,
           \t.check_member = btf_df_check_member,
           \t.check_kflag_member = btf_df_check_kflag_member,
           \t.log_details = btf_ref_type_log,
-          \t.seq_show = btf_df_seq_show,
+          \t.show = btf_df_show,
           };
 
           static s32 btf_type_tag_check_meta(struct btf_verifier_env *env,
@@ -257,13 +257,13 @@ jobs:
           \treturn 0;
           }
 
-          static struct btf_kind_operations type_tag_ops = {
+          static const struct btf_kind_operations type_tag_ops = {
           \t.check_meta = btf_type_tag_check_meta,
           \t.resolve = btf_df_resolve,
           \t.check_member = btf_df_check_member,
           \t.check_kflag_member = btf_df_check_kflag_member,
           \t.log_details = btf_ref_type_log,
-          \t.seq_show = btf_df_seq_show,
+          \t.show = btf_df_show,
           };
 
           static s32 btf_enum64_check_meta(struct btf_verifier_env *env,
@@ -280,13 +280,13 @@ jobs:
           \treturn meta_needed;
           }
 
-          static struct btf_kind_operations enum64_ops = {
+          static const struct btf_kind_operations enum64_ops = {
           \t.check_meta = btf_enum64_check_meta,
           \t.resolve = btf_df_resolve,
           \t.check_member = btf_df_check_member,
           \t.check_kflag_member = btf_df_check_kflag_member,
           \t.log_details = btf_ref_type_log,
-          \t.seq_show = btf_df_seq_show,
+          \t.show = btf_df_show,
           };
 
           static const struct btf_kind_operations * const kind_ops[NR_BTF_KINDS] = {"""
@@ -467,4 +467,3 @@ jobs:
         with:
           name: Kernel_r15-bpf-ak3
           path: ${{ github.workspace }}/kernel_workspace/common/*.zip
-
