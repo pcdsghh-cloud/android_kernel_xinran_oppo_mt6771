@@ -12,7 +12,7 @@ on:
         type: string
         default: bpf
       integrate_ksu:
-        description: '集成官方 KernelSU（测试用，可关闭）'
+        description: '集成 rksu KernelSU（测试用，可关闭）'
         required: false
         type: boolean
         default: false
@@ -73,59 +73,45 @@ jobs:
           fi
           echo "CLANG_PATH=$(pwd)/clang" >> $GITHUB_ENV
           echo "PATH=$(pwd)/clang/bin:$PATH" >> $GITHUB_ENV
-      - name: 检出上游 r15-5.10bpf 分支（4.14.357 + 5.10bpf 合并树）
+      - name: 检出仓库（完整历史，用于合并）
         uses: actions/checkout@v4
         with:
-          repository: Winkmoon/android_kernel_xinran_oppo_mt6771
-          ref: r15-5.10bpf
-          fetch-depth: 1
+          fetch-depth: 0
           path: kernel_workspace/common
 
-      - name: 合并步骤（已跳过：直接使用固定提交）
+      - name: 合并 android10(R15) + 5.10bpf BPF
         run: |
-          echo "skip merge: building from pinned upstream commit dd1f5b0c"
-          cd kernel_workspace/common && git log -1 --oneline
-      - name: 集成官方KernelSU
+          cd kernel_workspace/common
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/Winkmoon/android_kernel_xinran_oppo_mt6771.git
+          git fetch upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
+          git checkout -B r15-bpf upstream/android10
+          if git merge --squash upstream/5.10bpf; then
+            echo 'squash merge clean'
+          else
+            echo 'conflicted files:'
+            conflicts=$(git diff --name-only --diff-filter=U)
+            echo "$conflicts"
+            if [ "$conflicts" != '.github/workflows/build.yml' ]; then echo '::error::unexpected conflicts'; exit 1; fi
+            git checkout --ours .github/workflows/build.yml
+            git add -f .github/workflows/build.yml
+          fi
+          git commit -m 'Merge 5.10bpf BPF backport onto R15 android10 (squash)'
+          git log -3 --oneline
+          rm -f android/abi_gki_protected_exports_* || true
+          touch .scmversion
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
+      
+      - name: 集成rksu
         if: ${{ inputs.integrate_ksu }}
         id: ksu_version
         run: |
           cd kernel_workspace/common
-          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s main
+          curl -LSs "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" | bash -s main
           echo "CONFIG_KSU=y" >> ./arch/arm64/configs/oppo6771_defconfig
           echo "CONFIG_KSU_TOOLKIT_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
           # echo "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
-          # --- 4.14 arm64 compatibility patches for tiann KernelSU main ---
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('drivers/kernelsu/hook/syscall_hook.h')
-          s = p.read_text()
-          old = "#elif defined(__riscv)\ntypedef long (*syscall_fn_t)(const struct pt_regs *);\n#endif"
-          new = "#elif defined(__riscv) || defined(__aarch64__)\ntypedef long (*syscall_fn_t)(const struct pt_regs *);\n#endif"
-          if old in s and '__aarch64__' not in s:
-              p.write_text(s.replace(old, new, 1)); print('patch: syscall_fn_t arm64 typedef added')
-          else:
-              print('patch: syscall_hook.h already ok/missing')
-          p = Path('drivers/kernelsu/core/init.c')
-          s = p.read_text()
-          marker = '#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)\nMODULE_IMPORT_NS('
-          if 'MODULE_IMPORT_NS' in s and '#ifndef MODULE_IMPORT_NS' not in s and marker in s:
-              s = s.replace(marker, '#ifndef MODULE_IMPORT_NS\n#define MODULE_IMPORT_NS(ns)\n#endif\n' + marker, 1)
-              p.write_text(s); print('patch: MODULE_IMPORT_NS fallback added')
-          else:
-              print('patch: init.c marker not found')
-          p = Path('drivers/kernelsu/feature/sucompat.c')
-          s = p.read_text()
-          if '#include <linux/pgtable.h>' in s:
-              p.write_text(s.replace('#include <linux/pgtable.h>', '#include <asm/pgtable.h>', 1)); print('patch: sucompat pgtable include')
-          p = Path('drivers/kernelsu/sulog/event.c')
-          s = p.read_text()
-          if '#include <linux/minmax.h>' in s:
-              p.write_text(s.replace('#include <linux/minmax.h>', '#include <linux/kernel.h>', 1)); print('patch: event minmax include')
-          p = Path('drivers/kernelsu/infra/su_mount_ns.c')
-          s = p.read_text()
-          if '#include <uapi/linux/mount.h>' in s:
-              p.write_text(s.replace('#include <uapi/linux/mount.h>\n', '', 1)); print('patch: su_mount_ns mount include removed')
-          PY
 
       
       - name: 添加制作名称
@@ -148,6 +134,10 @@ jobs:
           # CONFIG_TRUSTONIC_TEE_VERSION=500 (gud/500 driver) which hangs at nq_boot_tee.
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
+
+      - name: SELinux policy 版本回移（Android 17）+ 强制 panic 日志
+        run: |
+          cd kernel_workspace/common
           # Android 17 SELinux policy needs a newer policy version than 4.14 supports (31).
           # SELinux: persuade the 4.14 policy parser to accept Android 17 policies (v32 GLBLUB,
           # v33 compressed filename transitions, v34 cond xperms, v35 neveraudit).
@@ -240,22 +230,257 @@ jobs:
           sed -i '/PSTORE/d' ./arch/arm64/configs/oppo6771_defconfig
           echo '# CONFIG_PSTORE is not set' >> ./arch/arm64/configs/oppo6771_defconfig
           grep -n -i PSTORE ./arch/arm64/configs/oppo6771_defconfig || true
+
+      - name: BTF 上限与 kinds 16-19 回移（Android 17 需要）
+        run: |
+          cd kernel_workspace/common
+          cat > /tmp/btf_a17_patch.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Backport BTF kinds 14..19 and the modern BTF size limits into the
+          android_kernel_xinran_oppo_mt6771 tree (Linux 4.14, branch r15-5.10bpf).
+
+          Why
+          ---
+          Android 13+ userspace (libbpf / NetBpfLoad) hands BPF objects to the kernel
+          with BTF built by a modern pahole.  Two independent things stop a 4.14 kernel
+          from accepting them:
+
+            1. include/uapi/linux/btf.h clamps type ids and string offsets to 16 bits
+               (BTF_MAX_TYPE / BTF_MAX_NAME_OFFSET = 0xffff).  A modern object exceeds
+               that and the whole BTF is rejected.
+            2. BTF_INFO_KIND() masks the kind with 0x0f (4 bits), so kinds >= 16 cannot
+               even be represented.  Android 16/17 objects use FLOAT(16), DECL_TAG(17),
+               TYPE_TAG(18) and ENUM64(19).
+
+          This tree already carries VAR(14) and DATASEC(15) plus var_ops/datasec_ops, so
+          only the missing half is added here.
+
+          Adapted from
+          ------------
+          gaozhenyang56-blip/wayne-hyperos4 :: tools/patch_kernel_419_a17_bpf.py
+          (the tagged state `bootable-android16-gsi-btf`), retargeted at this tree's
+          actual source strings and restricted to the BTF parts.  Their wayne-specific
+          15W charge cap and NFLOG makefile hacks are deliberately NOT included.
+
+          NOT COMPILE-TESTED.  Run it in CI; every replacement asserts on an exact
+          source string and exits non-zero when a pattern is absent, so a mismatch
+          fails loudly instead of producing a half-patched tree.
+
+          Usage
+          -----
+              python3 tools/patch_kernel_414_a17_bpf.py <kernel_src_dir>
+          """
+
+          import pathlib
+          import sys
+
+
+          def rep(src: str, old: str, new: str, what: str) -> str:
+              if old not in src:
+                  raise SystemExit(f"[FAIL] pattern not found: {what}\n  expected: {old!r}")
+              return src.replace(old, new, 1)
+
+
+          # BTF_KIND_DECL_TAG and BTF_KIND_ENUM64 records.  struct btf_var and
+          # struct btf_var_secinfo are already present in this tree.
+          EXTRA_STRUCTS = """struct btf_decl_tag {
+          \t__s32\tcomponent_idx;
+          };
+
+          struct btf_enum64 {
+          \t__u32\tname_off;
+          \t__u32\tval_lo32;
+          \t__u32\tval_hi32;
+          };
+          #endif /* _UAPI__LINUX_BTF_H__ */"""
+
+          # Kind implementations.  FLOAT and TYPE_TAG carry no extra metadata, DECL_TAG
+          # carries one struct btf_decl_tag, ENUM64 carries one struct btf_enum64 per
+          # member.  FLOAT/TYPE_TAG return 0 like upstream does.
+          EXTRA_OPS = """static s32 btf_float_check_meta(struct btf_verifier_env *env,
+          \t\t\t\tconst struct btf_type *t,
+          \t\t\t\tu32 meta_left)
+          {
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid float vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn 0;
+          }
+
+          static const struct btf_kind_operations float_ops = {
+          \t.check_meta = btf_float_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static s32 btf_decl_tag_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t   const struct btf_type *t,
+          \t\t\t\t   u32 meta_left)
+          {
+          \tu32 meta_needed = sizeof(struct btf_decl_tag);
+          \tif (meta_left < meta_needed) {
+          \t\tbtf_verifier_log_basic(env, t, "meta_left:%u meta_needed:%u",
+          \t\t\t\t       meta_left, meta_needed);
+          \t\treturn -EINVAL;
+          \t}
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid decl_tag vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn meta_needed;
+          }
+
+          static const struct btf_kind_operations decl_tag_ops = {
+          \t.check_meta = btf_decl_tag_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static s32 btf_type_tag_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t   const struct btf_type *t,
+          \t\t\t\t   u32 meta_left)
+          {
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid type_tag vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn 0;
+          }
+
+          static const struct btf_kind_operations type_tag_ops = {
+          \t.check_meta = btf_type_tag_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static s32 btf_enum64_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t const struct btf_type *t,
+          \t\t\t\t u32 meta_left)
+          {
+          \tu32 meta_needed = btf_type_vlen(t) * sizeof(struct btf_enum64);
+          \tif (meta_left < meta_needed) {
+          \t\tbtf_verifier_log_basic(env, t, "meta_left:%u meta_needed:%u",
+          \t\t\t\t       meta_left, meta_needed);
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn meta_needed;
+          }
+
+          static const struct btf_kind_operations enum64_ops = {
+          \t.check_meta = btf_enum64_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static const struct btf_kind_operations * const kind_ops[NR_BTF_KINDS] = {"""
+
+
+          def patch_btf_h(root: pathlib.Path) -> None:
+              p = root / "include/uapi/linux/btf.h"
+              s = p.read_text(encoding="utf-8")
+
+              s = rep(s,
+                      "#define BTF_MAX_TYPE\t0x0000ffff",
+                      "#define BTF_MAX_TYPE\t0x7fffffff",
+                      "BTF_MAX_TYPE")
+              s = rep(s,
+                      "#define BTF_MAX_NAME_OFFSET\t0x0000ffff",
+                      "#define BTF_MAX_NAME_OFFSET\t0x7fffffff",
+                      "BTF_MAX_NAME_OFFSET")
+
+              s = rep(s,
+                      "#define BTF_INFO_KIND(info)\t(((info) >> 24) & 0x0f)",
+                      "#define BTF_INFO_KIND(info)\t(((info) >> 24) & 0x1f)",
+                      "BTF_INFO_KIND mask 0x0f -> 0x1f")
+
+              s = rep(s,
+                      "#define BTF_KIND_DATASEC\t15\t/* Section\t*/\n"
+                      "#define BTF_KIND_MAX\t\tBTF_KIND_DATASEC\n",
+                      "#define BTF_KIND_DATASEC\t15\t/* Section\t*/\n"
+                      "#define BTF_KIND_FLOAT\t\t16\t/* Floating point\t*/\n"
+                      "#define BTF_KIND_DECL_TAG\t17\t/* Decl Tag\t*/\n"
+                      "#define BTF_KIND_TYPE_TAG\t18\t/* Type Tag\t*/\n"
+                      "#define BTF_KIND_ENUM64\t\t19\t/* Enumeration up to 64-bit */\n"
+                      "#define BTF_KIND_MAX\t\tBTF_KIND_ENUM64\n",
+                      "BTF_KIND_MAX block (NR_BTF_KINDS follows it automatically)")
+
+              s = rep(s,
+                      "#endif /* _UAPI__LINUX_BTF_H__ */",
+                      EXTRA_STRUCTS,
+                      "btf.h end guard")
+
+              # newline="\n" keeps LF on every host, so the resulting tree stays
+              # byte-identical to the C sources in git.
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("[ok] include/uapi/linux/btf.h")
+
+
+          def patch_btf_c(root: pathlib.Path) -> None:
+              p = root / "kernel/bpf/btf.c"
+              s = p.read_text(encoding="utf-8")
+
+              s = rep(s,
+                      '\t[BTF_KIND_DATASEC]\t= "DATASEC",\n};',
+                      '\t[BTF_KIND_DATASEC]\t= "DATASEC",\n'
+                      '\t[BTF_KIND_FLOAT]\t= "FLOAT",\n'
+                      '\t[BTF_KIND_DECL_TAG]\t= "DECL_TAG",\n'
+                      '\t[BTF_KIND_TYPE_TAG]\t= "TYPE_TAG",\n'
+                      '\t[BTF_KIND_ENUM64]\t= "ENUM64",\n};',
+                      "btf_kind_str table")
+
+              s = rep(s,
+                      "static const struct btf_kind_operations * const kind_ops[NR_BTF_KINDS] = {",
+                      EXTRA_OPS,
+                      "kind_ops definition")
+
+              s = rep(s,
+                      "\t[BTF_KIND_DATASEC] = &datasec_ops,\n};",
+                      "\t[BTF_KIND_DATASEC] = &datasec_ops,\n"
+                      "\t[BTF_KIND_FLOAT] = &float_ops,\n"
+                      "\t[BTF_KIND_DECL_TAG] = &decl_tag_ops,\n"
+                      "\t[BTF_KIND_TYPE_TAG] = &type_tag_ops,\n"
+                      "\t[BTF_KIND_ENUM64] = &enum64_ops,\n};",
+                      "kind_ops initialiser list")
+
+              # newline="\n" keeps LF on every host, so the resulting tree stays
+              # byte-identical to the C sources in git.
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("[ok] kernel/bpf/btf.c")
+
+
+          def main() -> None:
+              if len(sys.argv) != 2:
+                  raise SystemExit(f"usage: {sys.argv[0]} <kernel_src_dir>")
+              root = pathlib.Path(sys.argv[1])
+              if not (root / "include/uapi/linux/btf.h").is_file():
+                  raise SystemExit(f"not a kernel tree: {root}")
+              patch_btf_h(root)
+              patch_btf_c(root)
+              print("done: BTF kinds 14..19 + 32-bit type id / string offset limits")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 /tmp/btf_a17_patch.py .
       
-      - name: 提升 BTF 类型/字符串表上限（modern pahole）
-        run: |
-          cd kernel_workspace/common
-          sed -i 's/^#define BTF_MAX_TYPE\t0x0000ffff$/#define BTF_MAX_TYPE\t0x7fffffff/' include/uapi/linux/btf.h
-          sed -i 's/^#define BTF_MAX_NAME_OFFSET\t0x0000ffff$/#define BTF_MAX_NAME_OFFSET\t0x7fffffff/' include/uapi/linux/btf.h
-          grep -n 'BTF_MAX_TYPE\|BTF_MAX_NAME_OFFSET' include/uapi/linux/btf.h
-
-      - name: BTF kinds 16-19 回移（FLOAT/DECL_TAG/TYPE_TAG/ENUM64）
-        run: |
-          cd kernel_workspace/common
-          python3 - <<'PY'
-          import base64
-          exec(base64.b64decode("IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwojIEJhY2twb3J0IEJURiBraW5kcyAxNi4uMTkgKEZMT0FUIC8gREVDTF9UQUcgLyBUWVBFX1RBRyAvIEVOVU02NCkgZm9yIEFuZHJvaWQgMTcgYnBmbG9hZGVyLgpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKCmRlZiBmYWlsKG1zZyk6CiAgICByYWlzZSBTeXN0ZW1FeGl0KCJGQVRBTDogIiArIG1zZykKCmJoID0gUGF0aCgiaW5jbHVkZS91YXBpL2xpbnV4L2J0Zi5oIikKcyA9IGJoLnJlYWRfdGV4dCgpCmlmICJCVEZfS0lORF9FTlVNNjQiIGluIHM6CiAgICBwcmludCgiYnRmLmggYWxyZWFkeSBwYXRjaGVkIikKZWxzZToKICAgIGlmICIoKChpbmZvKSA+PiAyNCkgJiAweDBmKSIgbm90IGluIHM6CiAgICAgICAgZmFpbCgiQlRGX0lORk9fS0lORCBtYXNrIG5vdCBmb3VuZCIpCiAgICBzID0gcy5yZXBsYWNlKCIoKChpbmZvKSA+PiAyNCkgJiAweDBmKSIsICIoKChpbmZvKSA+PiAyNCkgJiAweDFmKSIsIDEpCiAgICBhbmNob3IgPSAiI2RlZmluZSBCVEZfS0lORF9EQVRBU0VDXHQxNVx0LyogU2VjdGlvblx0Ki9cbiIKICAgIGlmIGFuY2hvciBub3QgaW4gczoKICAgICAgICBmYWlsKCJCVEZfS0lORF9EQVRBU0VDIGRlZmluZSBub3QgZm91bmQiKQogICAgcyA9IHMucmVwbGFjZShhbmNob3IsIGFuY2hvcgogICAgICAgICsgIiNkZWZpbmUgQlRGX0tJTkRfRkxPQVRcdFx0MTZcdC8qIEZsb2F0aW5nIHBvaW50XHQqL1xuIgogICAgICAgICsgIiNkZWZpbmUgQlRGX0tJTkRfREVDTF9UQUdcdDE3XHQvKiBEZWNsIFRhZ1x0Ki9cbiIKICAgICAgICArICIjZGVmaW5lIEJURl9LSU5EX1RZUEVfVEFHXHQxOFx0LyogVHlwZSBUYWdcdCovXG4iCiAgICAgICAgKyAiI2RlZmluZSBCVEZfS0lORF9FTlVNNjRcdFx0MTlcdC8qIEVudW1lcmF0aW9uIHVwIHRvIDY0LWJpdCAqL1xuIiwgMSkKICAgIHMgPSBzLnJlcGxhY2UoIiNkZWZpbmUgQlRGX0tJTkRfTUFYXHRcdEJURl9LSU5EX0RBVEFTRUMiLAogICAgICAgICAgICAgICAgICAiI2RlZmluZSBCVEZfS0lORF9NQVhcdFx0QlRGX0tJTkRfRU5VTTY0IiwgMSkKICAgIGd1YXJkID0gIiNlbmRpZiAvKiBfVUFQSV9fTElOVVhfQlRGX0hfXyAqLyIKICAgIGlmIGd1YXJkIG5vdCBpbiBzOgogICAgICAgIGZhaWwoImJ0Zi5oIGd1YXJkIG5vdCBmb3VuZCIpCiAgICBleHRyYSA9ICgic3RydWN0IGJ0Zl9kZWNsX3RhZyB7XG5cdF9fczMyXHRjb21wb25lbnRfaWR4O1xufTtcblxuIgogICAgICAgICAgICAgInN0cnVjdCBidGZfZW51bTY0IHtcblx0X191MzJcdG5hbWVfb2ZmO1xuXHRfX3UzMlx0dmFsX2xvMzI7XG5cdF9fdTMyXHR2YWxfaGkzMjtcbn07XG5cbiIpCiAgICBzID0gcy5yZXBsYWNlKGd1YXJkLCBleHRyYSArIGd1YXJkLCAxKQogICAgYmgud3JpdGVfdGV4dChzKQogICAgcHJpbnQoImJ0Zi5oIHBhdGNoZWQ6IGtpbmRzIDE2Li4xOSArIDUtYml0IGtpbmQgbWFzayIpCgpiYyA9IFBhdGgoImtlcm5lbC9icGYvYnRmLmMiKQpzID0gYmMucmVhZF90ZXh0KCkKSU1QTCA9IHInJycKc3RhdGljIHMzMiBidGZfZmxvYXRfY2hlY2tfbWV0YShzdHJ1Y3QgYnRmX3ZlcmlmaWVyX2VudiAqZW52LAoJCQkJY29uc3Qgc3RydWN0IGJ0Zl90eXBlICp0LAoJCQkJdTMyIG1ldGFfbGVmdCkKewoJaWYgKGJ0Zl90eXBlX3ZsZW4odCkgfHwgYnRmX3R5cGVfa2ZsYWcodCkpIHsKCQlidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCAiSW52YWxpZCBmbG9hdCB2bGVuL2tmbGFnIik7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiAwOwp9CgpzdGF0aWMgc3RydWN0IGJ0Zl9raW5kX29wZXJhdGlvbnMgZmxvYXRfb3BzID0gewoJLmNoZWNrX21ldGEgPSBidGZfZmxvYXRfY2hlY2tfbWV0YSwKCS5yZXNvbHZlID0gYnRmX2RmX3Jlc29sdmUsCgkuY2hlY2tfbWVtYmVyID0gYnRmX2RmX2NoZWNrX21lbWJlciwKCS5jaGVja19rZmxhZ19tZW1iZXIgPSBidGZfZGZfY2hlY2tfa2ZsYWdfbWVtYmVyLAoJLmxvZ19kZXRhaWxzID0gYnRmX3JlZl90eXBlX2xvZywKCS5zaG93ID0gYnRmX2RmX3Nob3csCn07CgpzdGF0aWMgczMyIGJ0Zl9kZWNsX3RhZ19jaGVja19tZXRhKHN0cnVjdCBidGZfdmVyaWZpZXJfZW52ICplbnYsCgkJCQkgICBjb25zdCBzdHJ1Y3QgYnRmX3R5cGUgKnQsCgkJCQkgICB1MzIgbWV0YV9sZWZ0KQp7Cgl1MzIgbWV0YV9uZWVkZWQgPSBzaXplb2Yoc3RydWN0IGJ0Zl9kZWNsX3RhZyk7CgoJaWYgKG1ldGFfbGVmdCA8IG1ldGFfbmVlZGVkKSB7CgkJYnRmX3ZlcmlmaWVyX2xvZ19iYXNpYyhlbnYsIHQsICJtZXRhX2xlZnQ6JXUgbWV0YV9uZWVkZWQ6JXUiLAoJCQkJICAgICAgIG1ldGFfbGVmdCwgbWV0YV9uZWVkZWQpOwoJCXJldHVybiAtRUlOVkFMOwoJfQoJaWYgKGJ0Zl90eXBlX3ZsZW4odCkgfHwgYnRmX3R5cGVfa2ZsYWcodCkpIHsKCQlidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCAiSW52YWxpZCBkZWNsX3RhZyB2bGVuL2tmbGFnIik7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiBtZXRhX25lZWRlZDsKfQoKc3RhdGljIHN0cnVjdCBidGZfa2luZF9vcGVyYXRpb25zIGRlY2xfdGFnX29wcyA9IHsKCS5jaGVja19tZXRhID0gYnRmX2RlY2xfdGFnX2NoZWNrX21ldGEsCgkucmVzb2x2ZSA9IGJ0Zl9kZl9yZXNvbHZlLAoJLmNoZWNrX21lbWJlciA9IGJ0Zl9kZl9jaGVja19tZW1iZXIsCgkuY2hlY2tfa2ZsYWdfbWVtYmVyID0gYnRmX2RmX2NoZWNrX2tmbGFnX21lbWJlciwKCS5sb2dfZGV0YWlscyA9IGJ0Zl9yZWZfdHlwZV9sb2csCgkuc2hvdyA9IGJ0Zl9kZl9zaG93LAp9OwoKc3RhdGljIHMzMiBidGZfdHlwZV90YWdfY2hlY2tfbWV0YShzdHJ1Y3QgYnRmX3ZlcmlmaWVyX2VudiAqZW52LAoJCQkJICAgY29uc3Qgc3RydWN0IGJ0Zl90eXBlICp0LAoJCQkJICAgdTMyIG1ldGFfbGVmdCkKewoJaWYgKGJ0Zl90eXBlX3ZsZW4odCkgfHwgYnRmX3R5cGVfa2ZsYWcodCkpIHsKCQlidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCAiSW52YWxpZCB0eXBlX3RhZyB2bGVuL2tmbGFnIik7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiAwOwp9CgpzdGF0aWMgc3RydWN0IGJ0Zl9raW5kX29wZXJhdGlvbnMgdHlwZV90YWdfb3BzID0gewoJLmNoZWNrX21ldGEgPSBidGZfdHlwZV90YWdfY2hlY2tfbWV0YSwKCS5yZXNvbHZlID0gYnRmX2RmX3Jlc29sdmUsCgkuY2hlY2tfbWVtYmVyID0gYnRmX2RmX2NoZWNrX21lbWJlciwKCS5jaGVja19rZmxhZ19tZW1iZXIgPSBidGZfZGZfY2hlY2tfa2ZsYWdfbWVtYmVyLAoJLmxvZ19kZXRhaWxzID0gYnRmX3JlZl90eXBlX2xvZywKCS5zaG93ID0gYnRmX2RmX3Nob3csCn07CgpzdGF0aWMgczMyIGJ0Zl9lbnVtNjRfY2hlY2tfbWV0YShzdHJ1Y3QgYnRmX3ZlcmlmaWVyX2VudiAqZW52LAoJCQkJIGNvbnN0IHN0cnVjdCBidGZfdHlwZSAqdCwKCQkJCSB1MzIgbWV0YV9sZWZ0KQp7Cgl1MzIgbWV0YV9uZWVkZWQgPSBidGZfdHlwZV92bGVuKHQpICogc2l6ZW9mKHN0cnVjdCBidGZfZW51bTY0KTsKCglpZiAobWV0YV9sZWZ0IDwgbWV0YV9uZWVkZWQpIHsKCQlidGZfdmVyaWZpZXJfbG9nX2Jhc2ljKGVudiwgdCwgIm1ldGFfbGVmdDoldSBtZXRhX25lZWRlZDoldSIsCgkJCQkgICAgICAgbWV0YV9sZWZ0LCBtZXRhX25lZWRlZCk7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiBtZXRhX25lZWRlZDsKfQoKc3RhdGljIHN0cnVjdCBidGZfa2luZF9vcGVyYXRpb25zIGVudW02NF9vcHMgPSB7CgkuY2hlY2tfbWV0YSA9IGJ0Zl9lbnVtNjRfY2hlY2tfbWV0YSwKCS5yZXNvbHZlID0gYnRmX2RmX3Jlc29sdmUsCgkuY2hlY2tfbWVtYmVyID0gYnRmX2RmX2NoZWNrX21lbWJlciwKCS5jaGVja19rZmxhZ19tZW1iZXIgPSBidGZfZGZfY2hlY2tfa2ZsYWdfbWVtYmVyLAoJLmxvZ19kZXRhaWxzID0gYnRmX3JlZl90eXBlX2xvZywKCS5zaG93ID0gYnRmX2RmX3Nob3csCn07CgonJycKaWYgIkJURl9LSU5EX0VOVU02NCIgaW4gczoKICAgIHByaW50KCJidGYuYyBhbHJlYWR5IHBhdGNoZWQiKQplbHNlOgogICAgayA9ICdcdFtCVEZfS0lORF9EQVRBU0VDXVx0PSAiREFUQVNFQyIsXG4nCiAgICBpZiBrIG5vdCBpbiBzOgogICAgICAgIGZhaWwoImJ0Zl9raW5kX3N0ciBEQVRBU0VDIGVudHJ5IG5vdCBmb3VuZCIpCiAgICBzID0gcy5yZXBsYWNlKGssIGsKICAgICAgICArICdcdFtCVEZfS0lORF9GTE9BVF1cdD0gIkZMT0FUIixcbicKICAgICAgICArICdcdFtCVEZfS0lORF9ERUNMX1RBR11cdD0gIkRFQ0xfVEFHIixcbicKICAgICAgICArICdcdFtCVEZfS0lORF9UWVBFX1RBR11cdD0gIlRZUEVfVEFHIixcbicKICAgICAgICArICdcdFtCVEZfS0lORF9FTlVNNjRdXHQ9ICJFTlVNNjQiLFxuJywgMSkKICAgIGFuY2hvciA9ICJzdGF0aWMgY29uc3Qgc3RydWN0IGJ0Zl9raW5kX29wZXJhdGlvbnMgKiBjb25zdCBraW5kX29wc1tOUl9CVEZfS0lORFNdID0geyIKICAgIGlmIGFuY2hvciBub3QgaW4gczoKICAgICAgICBmYWlsKCJraW5kX29wcyB0YWJsZSBub3QgZm91bmQiKQogICAgcyA9IHMucmVwbGFjZShhbmNob3IsIElNUEwgKyBhbmNob3IsIDEpCiAgICBlID0gIlx0W0JURl9LSU5EX0RBVEFTRUNdID0gJmRhdGFzZWNfb3BzLFxuIgogICAgaWYgZSBub3QgaW4gczoKICAgICAgICBmYWlsKCJraW5kX29wcyBEQVRBU0VDIGVudHJ5IG5vdCBmb3VuZCIpCiAgICBzID0gcy5yZXBsYWNlKGUsIGUKICAgICAgICArICJcdFtCVEZfS0lORF9GTE9BVF0gPSAmZmxvYXRfb3BzLFxuIgogICAgICAgICsgIlx0W0JURl9LSU5EX0RFQ0xfVEFHXSA9ICZkZWNsX3RhZ19vcHMsXG4iCiAgICAgICAgKyAiXHRbQlRGX0tJTkRfVFlQRV9UQUddID0gJnR5cGVfdGFnX29wcyxcbiIKICAgICAgICArICJcdFtCVEZfS0lORF9FTlVNNjRdID0gJmVudW02NF9vcHMsXG4iLCAxKQogICAgYmMud3JpdGVfdGV4dChzKQogICAgcHJpbnQoImJ0Zi5jIHBhdGNoZWQ6IGZsb2F0L2RlY2xfdGFnL3R5cGVfdGFnL2VudW02NCBvcHMiKQpwcmludCgiQlRGIGJhY2twb3J0IGRvbmUiKQ==").decode())
-          PY
-
       - name: 缓存 ccache 编译产物
         uses: actions/cache@v4
         with:
@@ -306,25 +531,6 @@ jobs:
           sha256sum out/arch/arm64/boot/Image
           echo "内核构建成功 ✓"
       
-      - name: 编译错误摘要（写入 Step Summary）
-        if: failure()
-        run: |
-          python3 - <<'PY'
-          import os, re, pathlib
-          p = pathlib.Path(os.environ.get("GITHUB_WORKSPACE", ".")) / "build.log"
-          lines = []
-          if p.exists():
-              txt = p.read_text(errors="ignore").splitlines()
-              pat = re.compile(r"error:|Error [0-9]|fatal error|undefined reference|No rule to make|warning: .*treated as error")
-              lines = [l for l in txt if pat.search(l)][-30:]
-          if not lines:
-              lines = ["(no matching error lines in build.log)"]
-          ssum = os.environ.get("GITHUB_STEP_SUMMARY")
-          with open(ssum, "a", encoding="utf-8") as f:
-              f.write("### Build errors\n\n```\n" + "\n".join(l[:400] for l in lines) + "\n```\n")
-          print("summary written:", len(lines), "lines")
-          PY
-
       - name: 克隆 AnyKernel3 并打包
         run: |
           cd kernel_workspace
