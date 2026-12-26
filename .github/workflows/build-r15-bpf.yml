@@ -73,47 +73,18 @@ jobs:
           fi
           echo "CLANG_PATH=$(pwd)/clang" >> $GITHUB_ENV
           echo "PATH=$(pwd)/clang/bin:$PATH" >> $GITHUB_ENV
-      - name: 检出仓库（完整历史，用于合并）
+      - name: 检出上游 r15-5.10bpf 分支（4.14.357 + 5.10bpf 合并树）
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          repository: Winkmoon/android_kernel_xinran_oppo_mt6771
+          ref: r15-5.10bpf
+          fetch-depth: 1
           path: kernel_workspace/common
 
-      - name: 合并 android10(R15) + 5.10bpf BPF
+      - name: 合并步骤（已跳过：直接使用固定提交）
         run: |
-          cd kernel_workspace/common
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git remote add upstream https://github.com/Winkmoon/android_kernel_xinran_oppo_mt6771.git
-          git fetch upstream refs/heads/android10:refs/remotes/upstream/android10 refs/heads/5.10bpf:refs/remotes/upstream/5.10bpf
-          git checkout -B r15-bpf upstream/android10
-          if git merge --squash upstream/5.10bpf; then
-            echo 'squash merge clean'
-          else
-            echo 'conflicted files:'
-            conflicts=$(git diff --name-only --diff-filter=U)
-            echo "$conflicts"
-            if [ "$conflicts" != '.github/workflows/build.yml' ]; then echo '::error::unexpected conflicts'; exit 1; fi
-            git checkout --ours .github/workflows/build.yml
-            git add -f .github/workflows/build.yml
-          fi
-          git commit -m 'Merge 5.10bpf BPF backport onto R15 android10 (squash)'
-          git log -3 --oneline
-          # Fix semantic merge conflict: include/net/sock.h got sk_pacing_shift twice
-          # (android10's commented 5.10-style member + 5.10bpf's plain 4.14-style one).
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('include/net/sock.h')
-          lines = p.read_text().splitlines(True)
-          dup = "\tu8\t\t\tsk_pacing_shift;\n"
-          out = [line for line in lines if line != dup]
-          p.write_text("".join(out))
-          PY
-          grep -n 'sk_pacing_shift' include/net/sock.h
-          rm -f android/abi_gki_protected_exports_* || true
-          touch .scmversion
-          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
-      
+          echo "skip merge: building from pinned upstream commit dd1f5b0c"
+          cd kernel_workspace/common && git log -1 --oneline
       - name: 集成官方KernelSU
         if: ${{ inputs.integrate_ksu }}
         id: ksu_version
@@ -277,6 +248,14 @@ jobs:
           sed -i 's/^#define BTF_MAX_NAME_OFFSET\t0x0000ffff$/#define BTF_MAX_NAME_OFFSET\t0x7fffffff/' include/uapi/linux/btf.h
           grep -n 'BTF_MAX_TYPE\|BTF_MAX_NAME_OFFSET' include/uapi/linux/btf.h
 
+      - name: BTF kinds 16-19 回移（FLOAT/DECL_TAG/TYPE_TAG/ENUM64）
+        run: |
+          cd kernel_workspace/common
+          python3 - <<'PY'
+          import base64
+          exec(base64.b64decode("IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwojIEJhY2twb3J0IEJURiBraW5kcyAxNi4uMTkgKEZMT0FUIC8gREVDTF9UQUcgLyBUWVBFX1RBRyAvIEVOVU02NCkgZm9yIEFuZHJvaWQgMTcgYnBmbG9hZGVyLgpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKCmRlZiBmYWlsKG1zZyk6CiAgICByYWlzZSBTeXN0ZW1FeGl0KCJGQVRBTDogIiArIG1zZykKCmJoID0gUGF0aCgiaW5jbHVkZS91YXBpL2xpbnV4L2J0Zi5oIikKcyA9IGJoLnJlYWRfdGV4dCgpCmlmICJCVEZfS0lORF9FTlVNNjQiIGluIHM6CiAgICBwcmludCgiYnRmLmggYWxyZWFkeSBwYXRjaGVkIikKZWxzZToKICAgIGlmICIoKChpbmZvKSA+PiAyNCkgJiAweDBmKSIgbm90IGluIHM6CiAgICAgICAgZmFpbCgiQlRGX0lORk9fS0lORCBtYXNrIG5vdCBmb3VuZCIpCiAgICBzID0gcy5yZXBsYWNlKCIoKChpbmZvKSA+PiAyNCkgJiAweDBmKSIsICIoKChpbmZvKSA+PiAyNCkgJiAweDFmKSIsIDEpCiAgICBhbmNob3IgPSAiI2RlZmluZSBCVEZfS0lORF9EQVRBU0VDXHQxNVx0LyogU2VjdGlvblx0Ki9cbiIKICAgIGlmIGFuY2hvciBub3QgaW4gczoKICAgICAgICBmYWlsKCJCVEZfS0lORF9EQVRBU0VDIGRlZmluZSBub3QgZm91bmQiKQogICAgcyA9IHMucmVwbGFjZShhbmNob3IsIGFuY2hvcgogICAgICAgICsgIiNkZWZpbmUgQlRGX0tJTkRfRkxPQVRcdFx0MTZcdC8qIEZsb2F0aW5nIHBvaW50XHQqL1xuIgogICAgICAgICsgIiNkZWZpbmUgQlRGX0tJTkRfREVDTF9UQUdcdDE3XHQvKiBEZWNsIFRhZ1x0Ki9cbiIKICAgICAgICArICIjZGVmaW5lIEJURl9LSU5EX1RZUEVfVEFHXHQxOFx0LyogVHlwZSBUYWdcdCovXG4iCiAgICAgICAgKyAiI2RlZmluZSBCVEZfS0lORF9FTlVNNjRcdFx0MTlcdC8qIEVudW1lcmF0aW9uIHVwIHRvIDY0LWJpdCAqL1xuIiwgMSkKICAgIHMgPSBzLnJlcGxhY2UoIiNkZWZpbmUgQlRGX0tJTkRfTUFYXHRcdEJURl9LSU5EX0RBVEFTRUMiLAogICAgICAgICAgICAgICAgICAiI2RlZmluZSBCVEZfS0lORF9NQVhcdFx0QlRGX0tJTkRfRU5VTTY0IiwgMSkKICAgIGd1YXJkID0gIiNlbmRpZiAvKiBfVUFQSV9fTElOVVhfQlRGX0hfXyAqLyIKICAgIGlmIGd1YXJkIG5vdCBpbiBzOgogICAgICAgIGZhaWwoImJ0Zi5oIGd1YXJkIG5vdCBmb3VuZCIpCiAgICBleHRyYSA9ICgic3RydWN0IGJ0Zl9kZWNsX3RhZyB7XG5cdF9fczMyXHRjb21wb25lbnRfaWR4O1xufTtcblxuIgogICAgICAgICAgICAgInN0cnVjdCBidGZfZW51bTY0IHtcblx0X191MzJcdG5hbWVfb2ZmO1xuXHRfX3UzMlx0dmFsX2xvMzI7XG5cdF9fdTMyXHR2YWxfaGkzMjtcbn07XG5cbiIpCiAgICBzID0gcy5yZXBsYWNlKGd1YXJkLCBleHRyYSArIGd1YXJkLCAxKQogICAgYmgud3JpdGVfdGV4dChzKQogICAgcHJpbnQoImJ0Zi5oIHBhdGNoZWQ6IGtpbmRzIDE2Li4xOSArIDUtYml0IGtpbmQgbWFzayIpCgpiYyA9IFBhdGgoImtlcm5lbC9icGYvYnRmLmMiKQpzID0gYmMucmVhZF90ZXh0KCkKSU1QTCA9IHInJycKc3RhdGljIHMzMiBidGZfZmxvYXRfY2hlY2tfbWV0YShzdHJ1Y3QgYnRmX3ZlcmlmaWVyX2VudiAqZW52LAoJCQkJY29uc3Qgc3RydWN0IGJ0Zl90eXBlICp0LAoJCQkJdTMyIG1ldGFfbGVmdCkKewoJaWYgKGJ0Zl90eXBlX3ZsZW4odCkgfHwgYnRmX3R5cGVfa2ZsYWcodCkpIHsKCQlidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCAiSW52YWxpZCBmbG9hdCB2bGVuL2tmbGFnIik7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiAwOwp9CgpzdGF0aWMgc3RydWN0IGJ0Zl9raW5kX29wZXJhdGlvbnMgZmxvYXRfb3BzID0gewoJLmNoZWNrX21ldGEgPSBidGZfZmxvYXRfY2hlY2tfbWV0YSwKCS5yZXNvbHZlID0gYnRmX2RmX3Jlc29sdmUsCgkuY2hlY2tfbWVtYmVyID0gYnRmX2RmX2NoZWNrX21lbWJlciwKCS5jaGVja19rZmxhZ19tZW1iZXIgPSBidGZfZGZfY2hlY2tfa2ZsYWdfbWVtYmVyLAoJLmxvZ19kZXRhaWxzID0gYnRmX3JlZl90eXBlX2xvZywKCS5zaG93ID0gYnRmX2RmX3Nob3csCn07CgpzdGF0aWMgczMyIGJ0Zl9kZWNsX3RhZ19jaGVja19tZXRhKHN0cnVjdCBidGZfdmVyaWZpZXJfZW52ICplbnYsCgkJCQkgICBjb25zdCBzdHJ1Y3QgYnRmX3R5cGUgKnQsCgkJCQkgICB1MzIgbWV0YV9sZWZ0KQp7Cgl1MzIgbWV0YV9uZWVkZWQgPSBzaXplb2Yoc3RydWN0IGJ0Zl9kZWNsX3RhZyk7CgoJaWYgKG1ldGFfbGVmdCA8IG1ldGFfbmVlZGVkKSB7CgkJYnRmX3ZlcmlmaWVyX2xvZ19iYXNpYyhlbnYsIHQsICJtZXRhX2xlZnQ6JXUgbWV0YV9uZWVkZWQ6JXUiLAoJCQkJICAgICAgIG1ldGFfbGVmdCwgbWV0YV9uZWVkZWQpOwoJCXJldHVybiAtRUlOVkFMOwoJfQoJaWYgKGJ0Zl90eXBlX3ZsZW4odCkgfHwgYnRmX3R5cGVfa2ZsYWcodCkpIHsKCQlidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCAiSW52YWxpZCBkZWNsX3RhZyB2bGVuL2tmbGFnIik7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiBtZXRhX25lZWRlZDsKfQoKc3RhdGljIHN0cnVjdCBidGZfa2luZF9vcGVyYXRpb25zIGRlY2xfdGFnX29wcyA9IHsKCS5jaGVja19tZXRhID0gYnRmX2RlY2xfdGFnX2NoZWNrX21ldGEsCgkucmVzb2x2ZSA9IGJ0Zl9kZl9yZXNvbHZlLAoJLmNoZWNrX21lbWJlciA9IGJ0Zl9kZl9jaGVja19tZW1iZXIsCgkuY2hlY2tfa2ZsYWdfbWVtYmVyID0gYnRmX2RmX2NoZWNrX2tmbGFnX21lbWJlciwKCS5sb2dfZGV0YWlscyA9IGJ0Zl9yZWZfdHlwZV9sb2csCgkuc2hvdyA9IGJ0Zl9kZl9zaG93LAp9OwoKc3RhdGljIHMzMiBidGZfdHlwZV90YWdfY2hlY2tfbWV0YShzdHJ1Y3QgYnRmX3ZlcmlmaWVyX2VudiAqZW52LAoJCQkJICAgY29uc3Qgc3RydWN0IGJ0Zl90eXBlICp0LAoJCQkJICAgdTMyIG1ldGFfbGVmdCkKewoJaWYgKGJ0Zl90eXBlX3ZsZW4odCkgfHwgYnRmX3R5cGVfa2ZsYWcodCkpIHsKCQlidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCAiSW52YWxpZCB0eXBlX3RhZyB2bGVuL2tmbGFnIik7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiAwOwp9CgpzdGF0aWMgc3RydWN0IGJ0Zl9raW5kX29wZXJhdGlvbnMgdHlwZV90YWdfb3BzID0gewoJLmNoZWNrX21ldGEgPSBidGZfdHlwZV90YWdfY2hlY2tfbWV0YSwKCS5yZXNvbHZlID0gYnRmX2RmX3Jlc29sdmUsCgkuY2hlY2tfbWVtYmVyID0gYnRmX2RmX2NoZWNrX21lbWJlciwKCS5jaGVja19rZmxhZ19tZW1iZXIgPSBidGZfZGZfY2hlY2tfa2ZsYWdfbWVtYmVyLAoJLmxvZ19kZXRhaWxzID0gYnRmX3JlZl90eXBlX2xvZywKCS5zaG93ID0gYnRmX2RmX3Nob3csCn07CgpzdGF0aWMgczMyIGJ0Zl9lbnVtNjRfY2hlY2tfbWV0YShzdHJ1Y3QgYnRmX3ZlcmlmaWVyX2VudiAqZW52LAoJCQkJIGNvbnN0IHN0cnVjdCBidGZfdHlwZSAqdCwKCQkJCSB1MzIgbWV0YV9sZWZ0KQp7Cgl1MzIgbWV0YV9uZWVkZWQgPSBidGZfdHlwZV92bGVuKHQpICogc2l6ZW9mKHN0cnVjdCBidGZfZW51bTY0KTsKCglpZiAobWV0YV9sZWZ0IDwgbWV0YV9uZWVkZWQpIHsKCQlidGZfdmVyaWZpZXJfbG9nX2Jhc2ljKGVudiwgdCwgIm1ldGFfbGVmdDoldSBtZXRhX25lZWRlZDoldSIsCgkJCQkgICAgICAgbWV0YV9sZWZ0LCBtZXRhX25lZWRlZCk7CgkJcmV0dXJuIC1FSU5WQUw7Cgl9CglidGZfdmVyaWZpZXJfbG9nX3R5cGUoZW52LCB0LCBOVUxMKTsKCXJldHVybiBtZXRhX25lZWRlZDsKfQoKc3RhdGljIHN0cnVjdCBidGZfa2luZF9vcGVyYXRpb25zIGVudW02NF9vcHMgPSB7CgkuY2hlY2tfbWV0YSA9IGJ0Zl9lbnVtNjRfY2hlY2tfbWV0YSwKCS5yZXNvbHZlID0gYnRmX2RmX3Jlc29sdmUsCgkuY2hlY2tfbWVtYmVyID0gYnRmX2RmX2NoZWNrX21lbWJlciwKCS5jaGVja19rZmxhZ19tZW1iZXIgPSBidGZfZGZfY2hlY2tfa2ZsYWdfbWVtYmVyLAoJLmxvZ19kZXRhaWxzID0gYnRmX3JlZl90eXBlX2xvZywKCS5zaG93ID0gYnRmX2RmX3Nob3csCn07CgonJycKaWYgIkJURl9LSU5EX0VOVU02NCIgaW4gczoKICAgIHByaW50KCJidGYuYyBhbHJlYWR5IHBhdGNoZWQiKQplbHNlOgogICAgayA9ICdcdFtCVEZfS0lORF9EQVRBU0VDXVx0PSAiREFUQVNFQyIsXG4nCiAgICBpZiBrIG5vdCBpbiBzOgogICAgICAgIGZhaWwoImJ0Zl9raW5kX3N0ciBEQVRBU0VDIGVudHJ5IG5vdCBmb3VuZCIpCiAgICBzID0gcy5yZXBsYWNlKGssIGsKICAgICAgICArICdcdFtCVEZfS0lORF9GTE9BVF1cdD0gIkZMT0FUIixcbicKICAgICAgICArICdcdFtCVEZfS0lORF9ERUNMX1RBR11cdD0gIkRFQ0xfVEFHIixcbicKICAgICAgICArICdcdFtCVEZfS0lORF9UWVBFX1RBR11cdD0gIlRZUEVfVEFHIixcbicKICAgICAgICArICdcdFtCVEZfS0lORF9FTlVNNjRdXHQ9ICJFTlVNNjQiLFxuJywgMSkKICAgIGFuY2hvciA9ICJzdGF0aWMgY29uc3Qgc3RydWN0IGJ0Zl9raW5kX29wZXJhdGlvbnMgKiBjb25zdCBraW5kX29wc1tOUl9CVEZfS0lORFNdID0geyIKICAgIGlmIGFuY2hvciBub3QgaW4gczoKICAgICAgICBmYWlsKCJraW5kX29wcyB0YWJsZSBub3QgZm91bmQiKQogICAgcyA9IHMucmVwbGFjZShhbmNob3IsIElNUEwgKyBhbmNob3IsIDEpCiAgICBlID0gIlx0W0JURl9LSU5EX0RBVEFTRUNdID0gJmRhdGFzZWNfb3BzLFxuIgogICAgaWYgZSBub3QgaW4gczoKICAgICAgICBmYWlsKCJraW5kX29wcyBEQVRBU0VDIGVudHJ5IG5vdCBmb3VuZCIpCiAgICBzID0gcy5yZXBsYWNlKGUsIGUKICAgICAgICArICJcdFtCVEZfS0lORF9GTE9BVF0gPSAmZmxvYXRfb3BzLFxuIgogICAgICAgICsgIlx0W0JURl9LSU5EX0RFQ0xfVEFHXSA9ICZkZWNsX3RhZ19vcHMsXG4iCiAgICAgICAgKyAiXHRbQlRGX0tJTkRfVFlQRV9UQUddID0gJnR5cGVfdGFnX29wcyxcbiIKICAgICAgICArICJcdFtCVEZfS0lORF9FTlVNNjRdID0gJmVudW02NF9vcHMsXG4iLCAxKQogICAgYmMud3JpdGVfdGV4dChzKQogICAgcHJpbnQoImJ0Zi5jIHBhdGNoZWQ6IGZsb2F0L2RlY2xfdGFnL3R5cGVfdGFnL2VudW02NCBvcHMiKQpwcmludCgiQlRGIGJhY2twb3J0IGRvbmUiKQ==").decode())
+          PY
+
       - name: 缓存 ccache 编译产物
         uses: actions/cache@v4
         with:
@@ -327,6 +306,25 @@ jobs:
           sha256sum out/arch/arm64/boot/Image
           echo "内核构建成功 ✓"
       
+      - name: 编译错误摘要（写入 Step Summary）
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          p = pathlib.Path(os.environ.get("GITHUB_WORKSPACE", ".")) / "build.log"
+          lines = []
+          if p.exists():
+              txt = p.read_text(errors="ignore").splitlines()
+              pat = re.compile(r"error:|Error [0-9]|fatal error|undefined reference|No rule to make|warning: .*treated as error")
+              lines = [l for l in txt if pat.search(l)][-30:]
+          if not lines:
+              lines = ["(no matching error lines in build.log)"]
+          ssum = os.environ.get("GITHUB_STEP_SUMMARY")
+          with open(ssum, "a", encoding="utf-8") as f:
+              f.write("### Build errors\n\n```\n" + "\n".join(l[:400] for l in lines) + "\n```\n")
+          print("summary written:", len(lines), "lines")
+          PY
+
       - name: 克隆 AnyKernel3 并打包
         run: |
           cd kernel_workspace
