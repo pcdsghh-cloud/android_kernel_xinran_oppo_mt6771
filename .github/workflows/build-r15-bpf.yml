@@ -147,6 +147,17 @@ jobs:
           # This phone's Trustonic TEE firmware is 410a.  5.10bpf defconfig defaults to
           # CONFIG_TRUSTONIC_TEE_VERSION=500 (gud/500 driver) which hangs at nq_boot_tee.
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
+          # Size trim: the dd1f5b0c defconfig generates a vmlinux BTF section
+          # (CONFIG_DEBUG_INFO_BTF) that adds ~5 MB to Image and no longer fits
+          # the 32 MiB boot partition. Android 17 netd loads pre-compiled BPF
+          # .o files with their own BTF, so the kernel vmlinux BTF is not needed.
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF=y/# CONFIG_DEBUG_INFO_BTF is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_DEBUG_INFO_DWARF4=y/# CONFIG_DEBUG_INFO_DWARF4 is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_WIREGUARD=y/# CONFIG_WIREGUARD is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_PCI=y/# CONFIG_PCI is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_JOYSTICK_XPAD_FF=y/# CONFIG_JOYSTICK_XPAD_FF is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_JOYSTICK_XPAD_LEDS=y/# CONFIG_JOYSTICK_XPAD_LEDS is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          grep -n "DEBUG_INFO_BTF\|WIREGUARD\|CONFIG_PCI=" ./arch/arm64/configs/oppo6771_defconfig || true
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
           # Android 17 SELinux policy needs a newer policy version than 4.14 supports (31).
           # SELinux: persuade the 4.14 policy parser to accept Android 17 policies (v32 GLBLUB,
@@ -507,6 +518,25 @@ jobs:
           sha256sum out/arch/arm64/boot/Image
           echo "内核构建成功 ✓"
       
+      - name: 尺寸校验（必须装进 32 MiB boot 分区）
+        run: |
+          cd kernel_workspace/common
+          # defensively drop .BTF if it is still present
+          llvm-objcopy -O binary -R .note -R .note.gnu.build-id -R .comment -R .BTF -S out/vmlinux out/arch/arm64/boot/Image
+          ls -l out/arch/arm64/boot/Image
+          python3 - <<'PY'
+          import gzip, os
+          img = open("out/arch/arm64/boot/Image", "rb").read()
+          gz = gzip.compress(img, compresslevel=9, mtime=0)
+          # boot layout: 2048 header + pad(gz + 104466 DTB) + pad(820638 ramdisk) + 12046336 trailer
+          pad = lambda n: (n + 2047) // 2048 * 2048
+          total = 2048 + pad(len(gz) + 104466) + pad(820638) + 12046336
+          print(f"Image={len(img)} gzip={len(gz)} boot_total={total} limit={32*1024*1024}")
+          if total > 32*1024*1024:
+              raise SystemExit(f"TOO BIG: boot image {total} bytes exceeds 32 MiB")
+          print("size check OK")
+          PY
+
       - name: 克隆 AnyKernel3 并打包
         run: |
           cd kernel_workspace
