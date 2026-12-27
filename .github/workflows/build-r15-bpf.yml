@@ -84,20 +84,24 @@ jobs:
       - name: 最小 A17 补丁（SELinux v35 + uname 伪装）
         run: |
           cd kernel_workspace/common
-          cat > /tmp/a17_minimal.py <<'PYEOF'
+          cat > /tmp/a17_full.py <<'PYEOF'
           #!/usr/bin/env python3
-          """Minimal A17 bring-up patch for the R15 android10 kernel (4.14.336).
+          """Complete A17 bring-up patch for the R15 android10 kernel (4.14.336).
 
-          Only two independent, additive changes -- no BPF/BTF or driver changes:
+          Four additive changes:
 
-            1. SELinux policy version 32..35 (Android 17's policydb is v33/v35; a 4.14
-               kernel with POLICYDB_VERSION_MAX=30 rejects it, so init dies early and
-               the phone loops on the OPPO logo).
-            2. uname spoof: bpfloader / netbpfload / netd / uprobestats on Android V+
-               refuse to run on a kernel < 5.10.199.  Report 5.10.253 to those comms
-               only, leaving uname -r untouched for everything else.
+            1. SELinux: accept and correctly parse Android 17 policy versions 32..35
+                 - 32 GLBLUB, 33 compressed filename transitions (COMP_FTRANS),
+                   34 cond xperms, 35 neveraudit
+               Android 13's policy is v30, so none of this triggers there; A17's is v35.
+            2. uname spoof: report 5.10.253 to bpfloader/netbpfload/netd/uprobestats so
+               Android V+ BPF loaders run.
+            3. force-panic on kernel_restart: converts init's reboot loops into a panic
+               so the dmesg lands in the MTK ram_console and can be read back via
+               /proc/last_kmsg after rebooting into a working kernel.
+            4. (defconfig handling is done by the caller.)
 
-          Try-exit on every exact anchor so a mismatch fails loudly.
+          Every anchor is exact; a mismatch aborts loudly.
           """
 
           import pathlib
@@ -114,6 +118,7 @@ jobs:
 
 
           def patch_selinux(root: pathlib.Path) -> None:
+              # --- 1. version constants ---
               p = root / "security/selinux/include/security.h"
               s = p.read_text(encoding="utf-8")
               s = rep(s,
@@ -131,13 +136,15 @@ jobs:
               p.write_text(s, encoding="utf-8", newline="\n")
               print("[ok] security.h")
 
+              # --- 2. policydb ---
               p = root / "security/selinux/ss/policydb.c"
               s = p.read_text(encoding="utf-8")
+
               anchor = ("\t{\n\t\t.version\t= POLICYDB_VERSION_INFINIBAND,\n"
                         "\t\t.sym_num\t= SYM_NUM,\n\t\t.ocon_num\t= OCON_NUM,\n\t},\n};")
               if "POLICYDB_VERSION_NEVERAUDIT" not in s:
                   if anchor not in s:
-                      raise SystemExit("[FAIL] compat table anchor missing in policydb.c")
+                      raise SystemExit("[FAIL] compat table anchor missing")
                   add = ""
                   for v in ("GLBLUB", "COMP_FTRANS", "COND_XPERMS", "NEVERAUDIT"):
                       add += ("\t{\n\t\t.version\t= POLICYDB_VERSION_%s,\n"
@@ -145,15 +152,15 @@ jobs:
                   s = s.replace(anchor, anchor[:-3] + add + "};", 1)
                   print("[ok] policydb compat entries")
               else:
-                  print("[skip] policydb compat entries (already applied)")
+                  print("[skip] policydb compat entries")
 
+              # neveraudit bitmap (v35)
               a2 = ("\tif (p->policyvers >= POLICYDB_VERSION_PERMISSIVE) {\n"
                     "\t\trc = ebitmap_read(&p->permissive_map, fp);\n"
                     "\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n")
               if "neveraudit_tmp" not in s:
-                  # permissive_map read in android10 is at ~2418; match the exact block
                   if a2 not in s:
-                      raise SystemExit("[FAIL] permissive_map anchor missing in policydb.c")
+                      raise SystemExit("[FAIL] permissive_map anchor missing")
                   s = s.replace(a2, a2 + (
                       "\n\tif (p->policyvers >= POLICYDB_VERSION_NEVERAUDIT) {\n"
                       "\t\tstruct ebitmap neveraudit_tmp;\n\n"
@@ -163,7 +170,41 @@ jobs:
                       "\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n"), 1)
                   print("[ok] neveraudit map")
               else:
-                  print("[skip] neveraudit map (already applied)")
+                  print("[skip] neveraudit map")
+
+              # compressed filename transitions (v33)
+              a3 = "\tnel = le32_to_cpu(buf[0]);\n\n\tfor (i = 0; i < nel; i++) {"
+              if "POLICYDB_VERSION_COMP_FTRANS) {" not in s:
+                  if a3 not in s:
+                      raise SystemExit("[FAIL] filename_trans anchor missing")
+                  newf = (
+                      "\tnel = le32_to_cpu(buf[0]);\n\n"
+                      "\tif (p->policyvers >= POLICYDB_VERSION_COMP_FTRANS) {\n"
+                      "\t\tu32 ndatum, k;\n\t\tstruct ebitmap stmp;\n\n"
+                      "\t\tfor (i = 0; i < nel; i++) {\n"
+                      "\t\t\trc = next_entry(buf, fp, sizeof(u32));\n"
+                      "\t\t\tif (rc)\n\t\t\t\treturn rc;\n"
+                      "\t\t\tlen = le32_to_cpu(buf[0]);\n\n"
+                      "\t\t\trc = str_read(&name, GFP_KERNEL, fp, len);\n"
+                      "\t\t\tif (rc)\n\t\t\t\treturn rc;\n"
+                      "\t\t\tkfree(name);\n\t\t\tname = NULL;\n\n"
+                      "\t\t\trc = next_entry(buf, fp, sizeof(u32) * 3);\n"
+                      "\t\t\tif (rc)\n\t\t\t\treturn rc;\n"
+                      "\t\t\tndatum = le32_to_cpu(buf[2]);\n\n"
+                      "\t\t\tfor (k = 0; k < ndatum; k++) {\n"
+                      "\t\t\t\tebitmap_init(&stmp);\n"
+                      "\t\t\t\trc = ebitmap_read(&stmp, fp);\n"
+                      "\t\t\t\tebitmap_destroy(&stmp);\n"
+                      "\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n"
+                      "\t\t\t\trc = next_entry(buf, fp, sizeof(u32));\n"
+                      "\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n"
+                      "\t\t\t}\n\t\t}\n\t\treturn 0;\n\t}\n\n"
+                      "\tfor (i = 0; i < nel; i++) {")
+                  s = s.replace(a3, newf, 1)
+                  print("[ok] compressed filename transitions (v33)")
+              else:
+                  print("[skip] compressed filename transitions")
+
               p.write_text(s, encoding="utf-8", newline="\n")
               print("[ok] policydb.c")
 
@@ -184,9 +225,23 @@ jobs:
                      "\t\tstrcpy(tmp.release, \"5.10.253\");\n"
                      "\tup_read(&uts_sem);\n"
                      "\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n")
-              s = rep(s, old, new, "newuname uname spoof", optional=True)
+              s = rep(s, old, new, "newuname spoof", optional=True)
               p.write_text(s, encoding="utf-8", newline="\n")
               print("[ok] kernel/sys.c")
+
+
+          def patch_force_panic(root: pathlib.Path) -> None:
+              p = root / "kernel/reboot.c"
+              s = p.read_text(encoding="utf-8")
+              if "kdbg_force_panic" in s:
+                  print("[skip] force panic (already applied)")
+                  return
+              old = "\tkernel_restart_prepare(cmd);\n"
+              new = ('\tpr_emerg("kdbg_force_panic: preserving dmesg\\n");\n'
+                     '\tpanic("kdbg_force_panic");\n')
+              s = rep(s, old, new, "kernel_restart_prepare anchor")
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("[ok] kernel/reboot.c (force panic for log capture)")
 
 
           def main() -> None:
@@ -195,13 +250,14 @@ jobs:
                   raise SystemExit(f"not a kernel tree: {root}")
               patch_selinux(root)
               patch_uname(root)
-              print("done: minimal A17 SELinux + uname patch")
+              patch_force_panic(root)
+              print("done: full A17 patch (SELinux v35 + uname + force-panic)")
 
 
           if __name__ == "__main__":
               main()
           PYEOF
-          python3 /tmp/a17_minimal.py .
+          python3 /tmp/a17_full.py .
           rm -f android/abi_gki_protected_exports_* || true
           touch .scmversion
           sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
