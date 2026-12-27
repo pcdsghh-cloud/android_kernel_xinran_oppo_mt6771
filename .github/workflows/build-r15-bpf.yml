@@ -238,22 +238,6 @@ jobs:
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
       
-      - name: 缓存 ccache 编译产物
-        uses: actions/cache@v4
-        with:
-          path: ~/.ccache
-          key: ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-
-
-      - name: 缓存编译输出目录 out/
-        uses: actions/cache@v4
-        with:
-          path: kernel_workspace/common/out
-          key: out-${{ github.sha }}
-          restore-keys: |
-            out-
-
       - name: 清掉缓存带进来的旧成品（保留 .o 目标文件）
         run: |
           # out/ 缓存是为了复用编译好的 .o，但里面会带着上一次的 vmlinux / Image；
