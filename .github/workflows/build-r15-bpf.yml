@@ -85,7 +85,15 @@ jobs:
         run: |
           cd kernel_workspace/common
           git fetch origin refs/heads/android10:refs/remotes/origin/android10 --depth=1
-          git checkout origin/android10 -- arch/arm64/boot/dts arch/arm64/configs/oppo6771_defconfig
+          git checkout origin/android10 -- \
+            arch/arm64/boot/dts \
+            arch/arm64/configs/oppo6771_defconfig \
+            drivers/misc/mediatek \
+            drivers/fingerprint \
+            drivers/soc/oppo \
+            drivers/power/oplus \
+            drivers/misc/oplus \
+            sound/soc/codecs
           echo "R15 dts + defconfig restored from android10"
           git diff --stat --cached | tail -5
 
