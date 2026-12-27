@@ -81,10 +81,14 @@ jobs:
           fetch-depth: 1
           path: kernel_workspace/common
 
-      - name: 合并步骤（已跳过：直接使用固定提交）
+      - name: 用 android10 的 R15 dts + defconfig 覆盖
         run: |
-          echo "skip merge: building from pinned upstream commit dd1f5b0c"
-          cd kernel_workspace/common && git log -1 --oneline
+          cd kernel_workspace/common
+          git fetch origin refs/heads/android10:refs/remotes/origin/android10 --depth=1
+          git checkout origin/android10 -- arch/arm64/boot/dts arch/arm64/configs/oppo6771_defconfig
+          echo "R15 dts + defconfig restored from android10"
+          git diff --stat --cached | tail -5
+
       - name: 集成官方KernelSU
         if: ${{ inputs.integrate_ksu }}
         id: ksu_version
