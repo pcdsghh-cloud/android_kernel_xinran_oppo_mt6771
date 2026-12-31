@@ -16,39 +16,35 @@ jobs:
           //      /dev/block/platform/bootdevice/by-name/expdb  (raw, offset 0)
           //      and to /data/dbg_dmesg.txt when /data is mounted }
           //   parent: execve("/init.real", {"/init.real", NULL}, env)
-          // Build: aarch64-linux-gnu-gcc -nostdlib -static -Os -fno-stack-protector \
-          //        -fno-builtin -fno-asynchronous-unwind-tables -Wl,--build-id=none -s
           typedef unsigned long u64;
           typedef long s64;
 
-          static s64 sc(long n, long a, long b, long c, long d, long e, long f) {
+          static s64 sc(long n, long a, long b, long c, long d, long e) {
               register long x8 __asm__("x8") = n;
               register long x0 __asm__("x0") = a;
               register long x1 __asm__("x1") = b;
               register long x2 __asm__("x2") = c;
               register long x3 __asm__("x3") = d;
               register long x4 __asm__("x4") = e;
-              register long x5 __asm__("x5") = f;
               __asm__ volatile("svc #0"
                                : "+r"(x0)
-                               : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                               : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
                                : "memory");
               return (s64)x0;
           }
 
-          #define SYS_openat   56
-          #define SYS_close    57
-          #define SYS_read     63
-          #define SYS_write    64
+          #define SYS_openat    56
+          #define SYS_close     57
+          #define SYS_write     64
           #define SYS_nanosleep 101
-          #define SYS_syslog   116
-          #define SYS_clone    220
-          #define SYS_execve   221
-          #define AT_FDCWD     (-100)
-          #define O_WRONLY     1
-          #define O_RDWR       2
-          #define O_CREAT      0100
-          #define O_TRUNC      01000
+          #define SYS_syslog    116
+          #define SYS_clone     220
+          #define SYS_execve    221
+          #define SYS_exit      93
+          #define AT_FDCWD      (-100)
+          #define O_WRONLY      1
+          #define O_CREAT       0100
+          #define O_TRUNC       01000
 
           static char kbuf[1024 * 1024];
 
@@ -100,7 +96,7 @@ jobs:
               long pid = sc(SYS_clone, 17 /*SIGCHLD*/, 0, 0, 0, 0);
               if (pid == 0) {
                   logger_loop();
-                  sc(93 /*exit*/, 0, 0, 0, 0, 0);
+                  sc(SYS_exit, 0, 0, 0, 0, 0);
               }
               char *argv[2];
               argv[0] = arg0;
@@ -110,7 +106,6 @@ jobs:
               envp[1] = env1;
               envp[2] = 0;
               sc(SYS_execve, (long)path_init, (long)argv, (long)envp, 0, 0);
-              // if execve fails, keep the logger alive
               logger_loop();
           }
           CEOF
@@ -119,6 +114,7 @@ jobs:
           aarch64-linux-gnu-gcc -nostdlib -static -Os -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -Wl,--build-id=none -s -o out/init_dbg out/init_dbg.c
           ls -l out/init_dbg
           file out/init_dbg
+          readelf -h out/init_dbg | head -12
       - uses: actions/upload-artifact@v4
         with:
           name: init_dbg
