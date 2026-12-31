@@ -12,7 +12,7 @@ on:
         type: string
         default: bpf
       integrate_ksu:
-        description: '集成 rksu KernelSU（测试用，可关闭）'
+        description: '集成官方 KernelSU（测试用，可关闭）'
         required: false
         type: boolean
         default: false
@@ -73,204 +73,63 @@ jobs:
           fi
           echo "CLANG_PATH=$(pwd)/clang" >> $GITHUB_ENV
           echo "PATH=$(pwd)/clang/bin:$PATH" >> $GITHUB_ENV
-      - name: 检出 android10（R15 可启动完整树）
+      - name: 检出上游仓库（固定到 BTF 可启动提交 dd1f5b0c）
         uses: actions/checkout@v4
         with:
           repository: Winkmoon/android_kernel_xinran_oppo_mt6771
-          ref: android10
+          ref: dd1f5b0c2987f348f1b8afee189131a88e53b451
           fetch-depth: 1
           path: kernel_workspace/common
 
-      - name: 最小 A17 补丁（SELinux v35 + uname 伪装）
+      - name: 用 android10 的 R15 dts + defconfig 覆盖
         run: |
           cd kernel_workspace/common
-          cat > /tmp/a17_full.py <<'PYEOF'
-          #!/usr/bin/env python3
-          """Complete A17 bring-up patch for the R15 android10 kernel (4.14.336).
+          git fetch origin refs/heads/android10:refs/remotes/origin/android10 --depth=1
+          git checkout origin/android10 -- arch/arm64/boot/dts arch/arm64/configs/oppo6771_defconfig
+          echo "R15 dts + defconfig restored from android10"
+          git diff --stat --cached | tail -5
 
-          Four additive changes:
-
-            1. SELinux: accept and correctly parse Android 17 policy versions 32..35
-                 - 32 GLBLUB, 33 compressed filename transitions (COMP_FTRANS),
-                   34 cond xperms, 35 neveraudit
-               Android 13's policy is v30, so none of this triggers there; A17's is v35.
-            2. uname spoof: report 5.10.253 to bpfloader/netbpfload/netd/uprobestats so
-               Android V+ BPF loaders run.
-            3. force-panic on kernel_restart: converts init's reboot loops into a panic
-               so the dmesg lands in the MTK ram_console and can be read back via
-               /proc/last_kmsg after rebooting into a working kernel.
-            4. (defconfig handling is done by the caller.)
-
-          Every anchor is exact; a mismatch aborts loudly.
-          """
-
-          import pathlib
-          import sys
-
-
-          def rep(src: str, old: str, new: str, what: str, optional: bool = False) -> str:
-              if old in src:
-                  return src.replace(old, new, 1)
-              if optional:
-                  print(f"[skip] {what} (already applied)")
-                  return src
-              raise SystemExit(f"[FAIL] pattern not found: {what}\n  expected: {old!r}")
-
-
-          def patch_selinux(root: pathlib.Path) -> None:
-              # --- 1. version constants ---
-              p = root / "security/selinux/include/security.h"
-              s = p.read_text(encoding="utf-8")
-              s = rep(s,
-                      "#define POLICYDB_VERSION_INFINIBAND\t\t31",
-                      "#define POLICYDB_VERSION_INFINIBAND\t\t31\n"
-                      "#define POLICYDB_VERSION_GLBLUB\t\t32\n"
-                      "#define POLICYDB_VERSION_COMP_FTRANS\t33\n"
-                      "#define POLICYDB_VERSION_COND_XPERMS\t34\n"
-                      "#define POLICYDB_VERSION_NEVERAUDIT\t35",
-                      "security.h constants", optional=True)
-              s = rep(s,
-                      "#define POLICYDB_VERSION_MAX   POLICYDB_VERSION_XPERMS_IOCTL",
-                      "#define POLICYDB_VERSION_MAX   POLICYDB_VERSION_NEVERAUDIT",
-                      "security.h MAX", optional=True)
-              p.write_text(s, encoding="utf-8", newline="\n")
-              print("[ok] security.h")
-
-              # --- 2. policydb ---
-              p = root / "security/selinux/ss/policydb.c"
-              s = p.read_text(encoding="utf-8")
-
-              anchor = ("\t{\n\t\t.version\t= POLICYDB_VERSION_INFINIBAND,\n"
-                        "\t\t.sym_num\t= SYM_NUM,\n\t\t.ocon_num\t= OCON_NUM,\n\t},\n};")
-              if "POLICYDB_VERSION_NEVERAUDIT" not in s:
-                  if anchor not in s:
-                      raise SystemExit("[FAIL] compat table anchor missing")
-                  add = ""
-                  for v in ("GLBLUB", "COMP_FTRANS", "COND_XPERMS", "NEVERAUDIT"):
-                      add += ("\t{\n\t\t.version\t= POLICYDB_VERSION_%s,\n"
-                              "\t\t.sym_num\t= SYM_NUM,\n\t\t.ocon_num\t= OCON_NUM,\n\t},\n" % v)
-                  s = s.replace(anchor, anchor[:-3] + add + "};", 1)
-                  print("[ok] policydb compat entries")
-              else:
-                  print("[skip] policydb compat entries")
-
-              # neveraudit bitmap (v35)
-              a2 = ("\tif (p->policyvers >= POLICYDB_VERSION_PERMISSIVE) {\n"
-                    "\t\trc = ebitmap_read(&p->permissive_map, fp);\n"
-                    "\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n")
-              if "neveraudit_tmp" not in s:
-                  if a2 not in s:
-                      raise SystemExit("[FAIL] permissive_map anchor missing")
-                  s = s.replace(a2, a2 + (
-                      "\n\tif (p->policyvers >= POLICYDB_VERSION_NEVERAUDIT) {\n"
-                      "\t\tstruct ebitmap neveraudit_tmp;\n\n"
-                      "\t\tebitmap_init(&neveraudit_tmp);\n"
-                      "\t\trc = ebitmap_read(&neveraudit_tmp, fp);\n"
-                      "\t\tebitmap_destroy(&neveraudit_tmp);\n"
-                      "\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n"), 1)
-                  print("[ok] neveraudit map")
-              else:
-                  print("[skip] neveraudit map")
-
-              # compressed filename transitions (v33)
-              a3 = "\tnel = le32_to_cpu(buf[0]);\n\n\tfor (i = 0; i < nel; i++) {"
-              if "POLICYDB_VERSION_COMP_FTRANS) {" not in s:
-                  if a3 not in s:
-                      raise SystemExit("[FAIL] filename_trans anchor missing")
-                  newf = (
-                      "\tnel = le32_to_cpu(buf[0]);\n\n"
-                      "\tif (p->policyvers >= POLICYDB_VERSION_COMP_FTRANS) {\n"
-                      "\t\tu32 ndatum, k;\n\t\tstruct ebitmap stmp;\n\n"
-                      "\t\tfor (i = 0; i < nel; i++) {\n"
-                      "\t\t\trc = next_entry(buf, fp, sizeof(u32));\n"
-                      "\t\t\tif (rc)\n\t\t\t\treturn rc;\n"
-                      "\t\t\tlen = le32_to_cpu(buf[0]);\n\n"
-                      "\t\t\trc = str_read(&name, GFP_KERNEL, fp, len);\n"
-                      "\t\t\tif (rc)\n\t\t\t\treturn rc;\n"
-                      "\t\t\tkfree(name);\n\t\t\tname = NULL;\n\n"
-                      "\t\t\trc = next_entry(buf, fp, sizeof(u32) * 3);\n"
-                      "\t\t\tif (rc)\n\t\t\t\treturn rc;\n"
-                      "\t\t\tndatum = le32_to_cpu(buf[2]);\n\n"
-                      "\t\t\tfor (k = 0; k < ndatum; k++) {\n"
-                      "\t\t\t\tebitmap_init(&stmp);\n"
-                      "\t\t\t\trc = ebitmap_read(&stmp, fp);\n"
-                      "\t\t\t\tebitmap_destroy(&stmp);\n"
-                      "\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n"
-                      "\t\t\t\trc = next_entry(buf, fp, sizeof(u32));\n"
-                      "\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n"
-                      "\t\t\t}\n\t\t}\n\t\treturn 0;\n\t}\n\n"
-                      "\tfor (i = 0; i < nel; i++) {")
-                  s = s.replace(a3, newf, 1)
-                  print("[ok] compressed filename transitions (v33)")
-              else:
-                  print("[skip] compressed filename transitions")
-
-              p.write_text(s, encoding="utf-8", newline="\n")
-              print("[ok] policydb.c")
-
-
-          def patch_uname(root: pathlib.Path) -> None:
-              p = root / "kernel/sys.c"
-              s = p.read_text(encoding="utf-8")
-              old = ("\tdown_read(&uts_sem);\n"
-                     "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
-                     "\tup_read(&uts_sem);\n"
-                     "\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n")
-              new = ("\tdown_read(&uts_sem);\n"
-                     "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
-                     "\tif (!strncmp(current->comm, \"bpfloader\", 9) ||\n"
-                     "\t    !strncmp(current->comm, \"netbpfload\", 10) ||\n"
-                     "\t    !strncmp(current->comm, \"netd\", 4) ||\n"
-                     "\t    !strncmp(current->comm, \"uprobestats\", 11))\n"
-                     "\t\tstrcpy(tmp.release, \"5.10.253\");\n"
-                     "\tup_read(&uts_sem);\n"
-                     "\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n")
-              s = rep(s, old, new, "newuname spoof", optional=True)
-              p.write_text(s, encoding="utf-8", newline="\n")
-              print("[ok] kernel/sys.c")
-
-
-          def patch_force_panic(root: pathlib.Path) -> None:
-              p = root / "kernel/reboot.c"
-              s = p.read_text(encoding="utf-8")
-              if "kdbg_force_panic" in s:
-                  print("[skip] force panic (already applied)")
-                  return
-              old = "\tkernel_restart_prepare(cmd);\n"
-              new = ('\tpr_emerg("kdbg_force_panic: preserving dmesg\\n");\n'
-                     '\tpanic("kdbg_force_panic");\n')
-              s = rep(s, old, new, "kernel_restart_prepare anchor")
-              p.write_text(s, encoding="utf-8", newline="\n")
-              print("[ok] kernel/reboot.c (force panic for log capture)")
-
-
-          def main() -> None:
-              root = pathlib.Path(sys.argv[1])
-              if not (root / "security/selinux/ss/policydb.c").is_file():
-                  raise SystemExit(f"not a kernel tree: {root}")
-              patch_selinux(root)
-              patch_uname(root)
-              patch_force_panic(root)
-              print("done: full A17 patch (SELinux v35 + uname + force-panic)")
-
-
-          if __name__ == "__main__":
-              main()
-          PYEOF
-          python3 /tmp/a17_full.py .
-          rm -f android/abi_gki_protected_exports_* || true
-          touch .scmversion
-          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION =/' Makefile
-
-      - name: 集成rksu
+      - name: 集成官方KernelSU
         if: ${{ inputs.integrate_ksu }}
         id: ksu_version
         run: |
           cd kernel_workspace/common
-          curl -LSs "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" | bash -s main
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s main
           echo "CONFIG_KSU=y" >> ./arch/arm64/configs/oppo6771_defconfig
           echo "CONFIG_KSU_TOOLKIT_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
           # echo "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y" >> ./arch/arm64/configs/oppo6771_defconfig
+          # --- 4.14 arm64 compatibility patches for tiann KernelSU main ---
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/kernelsu/hook/syscall_hook.h')
+          s = p.read_text()
+          old = "#elif defined(__riscv)\ntypedef long (*syscall_fn_t)(const struct pt_regs *);\n#endif"
+          new = "#elif defined(__riscv) || defined(__aarch64__)\ntypedef long (*syscall_fn_t)(const struct pt_regs *);\n#endif"
+          if old in s and '__aarch64__' not in s:
+              p.write_text(s.replace(old, new, 1)); print('patch: syscall_fn_t arm64 typedef added')
+          else:
+              print('patch: syscall_hook.h already ok/missing')
+          p = Path('drivers/kernelsu/core/init.c')
+          s = p.read_text()
+          marker = '#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)\nMODULE_IMPORT_NS('
+          if 'MODULE_IMPORT_NS' in s and '#ifndef MODULE_IMPORT_NS' not in s and marker in s:
+              s = s.replace(marker, '#ifndef MODULE_IMPORT_NS\n#define MODULE_IMPORT_NS(ns)\n#endif\n' + marker, 1)
+              p.write_text(s); print('patch: MODULE_IMPORT_NS fallback added')
+          else:
+              print('patch: init.c marker not found')
+          p = Path('drivers/kernelsu/feature/sucompat.c')
+          s = p.read_text()
+          if '#include <linux/pgtable.h>' in s:
+              p.write_text(s.replace('#include <linux/pgtable.h>', '#include <asm/pgtable.h>', 1)); print('patch: sucompat pgtable include')
+          p = Path('drivers/kernelsu/sulog/event.c')
+          s = p.read_text()
+          if '#include <linux/minmax.h>' in s:
+              p.write_text(s.replace('#include <linux/minmax.h>', '#include <linux/kernel.h>', 1)); print('patch: event minmax include')
+          p = Path('drivers/kernelsu/infra/su_mount_ns.c')
+          s = p.read_text()
+          if '#include <uapi/linux/mount.h>' in s:
+              p.write_text(s.replace('#include <uapi/linux/mount.h>\n', '', 1)); print('patch: su_mount_ns mount include removed')
+          PY
 
       
       - name: 添加制作名称
@@ -292,8 +151,363 @@ jobs:
           # This phone's Trustonic TEE firmware is 410a.  5.10bpf defconfig defaults to
           # CONFIG_TRUSTONIC_TEE_VERSION=500 (gud/500 driver) which hangs at nq_boot_tee.
           sed -i 's/^CONFIG_TRUSTONIC_TEE_VERSION=.*/CONFIG_TRUSTONIC_TEE_VERSION="410"/' ./arch/arm64/configs/oppo6771_defconfig
+          # Size trim: the dd1f5b0c defconfig generates a vmlinux BTF section
+          # (CONFIG_DEBUG_INFO_BTF) that adds ~5 MB to Image and no longer fits
+          # the 32 MiB boot partition. Android 17 netd loads pre-compiled BPF
+          # .o files with their own BTF, so the kernel vmlinux BTF is not needed.
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF=y/# CONFIG_DEBUG_INFO_BTF is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_DEBUG_INFO_DWARF4=y/# CONFIG_DEBUG_INFO_DWARF4 is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_WIREGUARD=y/# CONFIG_WIREGUARD is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_PCI=y/# CONFIG_PCI is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_JOYSTICK_XPAD_FF=y/# CONFIG_JOYSTICK_XPAD_FF is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          sed -i 's/^CONFIG_JOYSTICK_XPAD_LEDS=y/# CONFIG_JOYSTICK_XPAD_LEDS is not set/' ./arch/arm64/configs/oppo6771_defconfig
+          grep -n "DEBUG_INFO_BTF\|WIREGUARD\|CONFIG_PCI=" ./arch/arm64/configs/oppo6771_defconfig || true
           grep -n 'CONFIG_TRUSTONIC_TEE_VERSION' ./arch/arm64/configs/oppo6771_defconfig
-      
+          # Android 17 SELinux policy needs a newer policy version than 4.14 supports (31).
+          # SELinux: persuade the 4.14 policy parser to accept Android 17 policies (v32 GLBLUB,
+          # v33 compressed filename transitions, v34 cond xperms, v35 neveraudit).
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # --- 1. version constants ---
+          p = Path('security/selinux/include/security.h')
+          s = p.read_text()
+          if 'POLICYDB_VERSION_NEVERAUDIT' not in s:
+              s = s.replace('#define POLICYDB_VERSION_INFINIBAND\t\t31',
+                            '#define POLICYDB_VERSION_INFINIBAND\t\t31\n'
+                            '#define POLICYDB_VERSION_GLBLUB\t\t32\n'
+                            '#define POLICYDB_VERSION_COMP_FTRANS\t33\n'
+                            '#define POLICYDB_VERSION_COND_XPERMS\t34\n'
+                            '#define POLICYDB_VERSION_NEVERAUDIT\t35')
+              s = s.replace('#define POLICYDB_VERSION_MAX   POLICYDB_VERSION_INFINIBAND',
+                            '#define POLICYDB_VERSION_MAX   POLICYDB_VERSION_NEVERAUDIT')
+              p.write_text(s)
+              print('patch: security.h versions 32..35')
+          else:
+              print('patch: security.h already')
+
+          # --- 2. compat table entries ---
+          p = Path('security/selinux/ss/policydb.c')
+          s = p.read_text()
+          anchor = '\t{\n\t\t.version\t= POLICYDB_VERSION_INFINIBAND,\n\t\t.sym_num\t= SYM_NUM,\n\t\t.ocon_num\t= OCON_NUM,\n\t},\n};'
+          if 'POLICYDB_VERSION_NEVERAUDIT' not in s:
+              if anchor not in s:
+                  raise SystemExit('FATAL: compat table anchor missing')
+              add = ''
+              for v in ('GLBLUB', 'COMP_FTRANS', 'COND_XPERMS', 'NEVERAUDIT'):
+                  add += '\t{\n\t\t.version\t= POLICYDB_VERSION_%s,\n\t\t.sym_num\t= SYM_NUM,\n\t\t.ocon_num\t= OCON_NUM,\n\t},\n' % v
+              s = s.replace(anchor, anchor[:-3] + add + '};', 1)
+              print('patch: policydb compat entries')
+
+          # --- 3. neveraudit map (v35) ---
+          a2 = '\tif (p->policyvers >= POLICYDB_VERSION_PERMISSIVE) {\n\t\trc = ebitmap_read(&p->permissive_map, fp);\n\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n'
+          if 'neveraudit_tmp' not in s:
+              if a2 not in s:
+                  raise SystemExit('FATAL: permissive_map anchor missing')
+              s = s.replace(a2, a2 + '\n\tif (p->policyvers >= POLICYDB_VERSION_NEVERAUDIT) {\n\t\tstruct ebitmap neveraudit_tmp;\n\n\t\tebitmap_init(&neveraudit_tmp);\n\t\trc = ebitmap_read(&neveraudit_tmp, fp);\n\t\tebitmap_destroy(&neveraudit_tmp);\n\t\tif (rc)\n\t\t\tgoto bad;\n\t}\n', 1)
+              print('patch: neveraudit map')
+
+          # --- 4. compressed filename transitions (v33) ---
+          a3 = '\tnel = le32_to_cpu(buf[0]);\n\n\tfor (i = 0; i < nel; i++) {'
+          if 'POLICYDB_VERSION_COMP_FTRANS) {' not in s:
+              if a3 not in s:
+                  raise SystemExit('FATAL: filename_trans anchor missing')
+              newf = ('\tnel = le32_to_cpu(buf[0]);\n\n'
+                      '\tif (p->policyvers >= POLICYDB_VERSION_COMP_FTRANS) {\n'
+                      '\t\tu32 ndatum, k;\n\t\tstruct ebitmap stmp;\n\n'
+                      '\t\tfor (i = 0; i < nel; i++) {\n'
+                      '\t\t\trc = next_entry(buf, fp, sizeof(u32));\n\t\t\tif (rc)\n\t\t\t\treturn rc;\n'
+                      '\t\t\tlen = le32_to_cpu(buf[0]);\n\n'
+                      '\t\t\trc = str_read(&name, GFP_KERNEL, fp, len);\n\t\t\tif (rc)\n\t\t\t\treturn rc;\n'
+                      '\t\t\tkfree(name);\n\t\t\tname = NULL;\n\n'
+                      '\t\t\trc = next_entry(buf, fp, sizeof(u32) * 3);\n\t\t\tif (rc)\n\t\t\t\treturn rc;\n'
+                      '\t\t\tndatum = le32_to_cpu(buf[2]);\n\n'
+                      '\t\t\tfor (k = 0; k < ndatum; k++) {\n'
+                      '\t\t\t\tebitmap_init(&stmp);\n'
+                      '\t\t\t\trc = ebitmap_read(&stmp, fp);\n'
+                      '\t\t\t\tebitmap_destroy(&stmp);\n\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n'
+                      '\t\t\t\trc = next_entry(buf, fp, sizeof(u32));\n\t\t\t\tif (rc)\n\t\t\t\t\treturn rc;\n'
+                      '\t\t\t}\n\t\t}\n\t\treturn 0;\n\t}\n\n'
+                      '\tfor (i = 0; i < nel; i++) {')
+              s = s.replace(a3, newf, 1)
+              print('patch: compressed filename transitions (discarded)')
+          p.write_text(s)
+          print('selinux patch done')
+          PY
+          # Force a panic on kernel restart so the dmesg is stored in pstore (panic path works).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/reboot.c')
+          s = p.read_text()
+          if 'kdbg_force_panic' not in s:
+              old = '\tkernel_restart_prepare(cmd);\n'
+              if old not in s:
+                  raise SystemExit('FATAL: kernel_restart_prepare anchor missing in kernel/reboot.c')
+              s = s.replace(old, '\tpr_emerg("kdbg_force_panic: preserving dmesg\\n");\n\tpanic("kdbg_force_panic");\n', 1)
+              p.write_text(s)
+              print('patch: forced panic on kernel_restart')
+          else:
+              print('patch: already applied')
+          PY
+          # Experiment: logging. With CONFIG_PSTORE=y the MTK ram_console is not registered
+          # (#ifndef CONFIG_PSTORE register_console(&ram_console)), and pstore console records
+          # stopped updating. Disable PSTORE so ram_console console + /proc/last_kmsg work again.
+          sed -i '/PSTORE/d' ./arch/arm64/configs/oppo6771_defconfig
+          echo '# CONFIG_PSTORE is not set' >> ./arch/arm64/configs/oppo6771_defconfig
+          grep -n -i PSTORE ./arch/arm64/configs/oppo6771_defconfig || true
+
+      - name: A17 configs (EROFS + NFLOG + BPF)
+        run: |
+          cd kernel_workspace/common
+          for kv in \
+            CONFIG_EROFS_FS=y \
+            CONFIG_EROFS_FS_ZIP=y \
+            CONFIG_EROFS_FS_XATTR=y \
+            CONFIG_EROFS_FS_SECURITY=y \
+            CONFIG_NETFILTER_XT_TARGET_NFLOG=y \
+            CONFIG_NETFILTER_NETLINK_LOG=y \
+            CONFIG_BPF_SYSCALL=y \
+            CONFIG_BPF_JIT=y \
+            CONFIG_BPF_JIT_ALWAYS_ON=y ; do
+            k=${kv%%=*}
+            sed -i "/^${k}=/d; /^# ${k} is not set/d" ./arch/arm64/configs/oppo6771_defconfig
+            echo "$kv" >> ./arch/arm64/configs/oppo6771_defconfig
+          done
+          echo "=== A17 configs now in defconfig ==="
+          grep -nE 'EROFS|NFLOG|BPF_SYSCALL|BPF_JIT' ./arch/arm64/configs/oppo6771_defconfig || true
+
+      - name: BTF kinds 16-19 鍥炵Щ锛圓ndroid 17 闇€瑕侊級
+        run: |
+          cd kernel_workspace/common
+          cat > /tmp/btf_a17_patch.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Backport BTF kinds 16..19 onto the dd1f5b0c A16-bootable tree.
+
+          dd1f5b0c already widened BTF_MAX_TYPE / BTF_MAX_NAME_OFFSET to 0x7fffffff,
+          so those two replacements are skipped when already applied.  The rest
+          (kind mask 0x0f->0x1f, kinds 16..19, ops) is identical to
+          patch_kernel_414_a17_bpf.py, whose anchors match this tree too.
+
+          Run inside CI: every replacement asserts on an exact source string and
+          exits non-zero when a pattern is absent, so a mismatch fails loudly.
+          """
+
+          import pathlib
+          import sys
+
+
+          def rep(src: str, old: str, new: str, what: str, optional: bool = False) -> str:
+              if old in src:
+                  return src.replace(old, new, 1)
+              if optional:
+                  print(f"[skip] {what}: already applied")
+                  return src
+              raise SystemExit(f"[FAIL] pattern not found: {what}\n  expected: {old!r}")
+
+
+          EXTRA_STRUCTS = """struct btf_decl_tag {
+          \t__s32\tcomponent_idx;
+          };
+
+          struct btf_enum64 {
+          \t__u32\tname_off;
+          \t__u32\tval_lo32;
+          \t__u32\tval_hi32;
+          };
+          #endif /* _UAPI__LINUX_BTF_H__ */"""
+
+          EXTRA_OPS = """static s32 btf_float_check_meta(struct btf_verifier_env *env,
+          \t\t\t\tconst struct btf_type *t,
+          \t\t\t\tu32 meta_left)
+          {
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid float vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn 0;
+          }
+
+          static const struct btf_kind_operations float_ops = {
+          \t.check_meta = btf_float_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static s32 btf_decl_tag_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t   const struct btf_type *t,
+          \t\t\t\t   u32 meta_left)
+          {
+          \tu32 meta_needed = sizeof(struct btf_decl_tag);
+          \tif (meta_left < meta_needed) {
+          \t\tbtf_verifier_log_basic(env, t, "meta_left:%u meta_needed:%u",
+          \t\t\t\t       meta_left, meta_needed);
+          \t\treturn -EINVAL;
+          \t}
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid decl_tag vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn meta_needed;
+          }
+
+          static const struct btf_kind_operations decl_tag_ops = {
+          \t.check_meta = btf_decl_tag_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static s32 btf_type_tag_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t   const struct btf_type *t,
+          \t\t\t\t   u32 meta_left)
+          {
+          \tif (btf_type_vlen(t) || btf_type_kflag(t)) {
+          \t\tbtf_verifier_log_type(env, t, "Invalid type_tag vlen/kflag");
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn 0;
+          }
+
+          static const struct btf_kind_operations type_tag_ops = {
+          \t.check_meta = btf_type_tag_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static s32 btf_enum64_check_meta(struct btf_verifier_env *env,
+          \t\t\t\t const struct btf_type *t,
+          \t\t\t\t u32 meta_left)
+          {
+          \tu32 meta_needed = btf_type_vlen(t) * sizeof(struct btf_enum64);
+          \tif (meta_left < meta_needed) {
+          \t\tbtf_verifier_log_basic(env, t, "meta_left:%u meta_needed:%u",
+          \t\t\t\t       meta_left, meta_needed);
+          \t\treturn -EINVAL;
+          \t}
+          \tbtf_verifier_log_type(env, t, NULL);
+          \treturn meta_needed;
+          }
+
+          static const struct btf_kind_operations enum64_ops = {
+          \t.check_meta = btf_enum64_check_meta,
+          \t.resolve = btf_df_resolve,
+          \t.check_member = btf_df_check_member,
+          \t.check_kflag_member = btf_df_check_kflag_member,
+          \t.log_details = btf_ref_type_log,
+          \t.show = btf_df_show,
+          };
+
+          static const struct btf_kind_operations * const kind_ops[NR_BTF_KINDS] = {"""
+
+
+          def patch_btf_h(root: pathlib.Path) -> None:
+              p = root / "include/uapi/linux/btf.h"
+              s = p.read_text(encoding="utf-8")
+
+              s = rep(s, "#define BTF_MAX_TYPE\t0x0000ffff",
+                      "#define BTF_MAX_TYPE\t0x7fffffff", "BTF_MAX_TYPE", optional=True)
+              s = rep(s, "#define BTF_MAX_NAME_OFFSET\t0x0000ffff",
+                      "#define BTF_MAX_NAME_OFFSET\t0x7fffffff", "BTF_MAX_NAME_OFFSET", optional=True)
+
+              s = rep(s,
+                      "#define BTF_INFO_KIND(info)\t(((info) >> 24) & 0x0f)",
+                      "#define BTF_INFO_KIND(info)\t(((info) >> 24) & 0x1f)",
+                      "BTF_INFO_KIND mask 0x0f -> 0x1f")
+
+              s = rep(s,
+                      "#define BTF_KIND_DATASEC\t15\t/* Section\t*/\n"
+                      "#define BTF_KIND_MAX\t\tBTF_KIND_DATASEC\n",
+                      "#define BTF_KIND_DATASEC\t15\t/* Section\t*/\n"
+                      "#define BTF_KIND_FLOAT\t\t16\t/* Floating point\t*/\n"
+                      "#define BTF_KIND_DECL_TAG\t17\t/* Decl Tag\t*/\n"
+                      "#define BTF_KIND_TYPE_TAG\t18\t/* Type Tag\t*/\n"
+                      "#define BTF_KIND_ENUM64\t\t19\t/* Enumeration up to 64-bit */\n"
+                      "#define BTF_KIND_MAX\t\tBTF_KIND_ENUM64\n",
+                      "BTF_KIND_MAX block")
+
+              s = rep(s,
+                      "#endif /* _UAPI__LINUX_BTF_H__ */",
+                      EXTRA_STRUCTS,
+                      "btf.h end guard")
+
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("[ok] include/uapi/linux/btf.h")
+
+
+          def patch_btf_c(root: pathlib.Path) -> None:
+              p = root / "kernel/bpf/btf.c"
+              s = p.read_text(encoding="utf-8")
+
+              s = rep(s,
+                      '\t[BTF_KIND_DATASEC]\t= "DATASEC",\n};',
+                      '\t[BTF_KIND_DATASEC]\t= "DATASEC",\n'
+                      '\t[BTF_KIND_FLOAT]\t= "FLOAT",\n'
+                      '\t[BTF_KIND_DECL_TAG]\t= "DECL_TAG",\n'
+                      '\t[BTF_KIND_TYPE_TAG]\t= "TYPE_TAG",\n'
+                      '\t[BTF_KIND_ENUM64]\t= "ENUM64",\n};',
+                      "btf_kind_str table")
+
+              s = rep(s,
+                      "static const struct btf_kind_operations * const kind_ops[NR_BTF_KINDS] = {",
+                      EXTRA_OPS,
+                      "kind_ops definition")
+
+              s = rep(s,
+                      "\t[BTF_KIND_DATASEC] = &datasec_ops,\n};",
+                      "\t[BTF_KIND_DATASEC] = &datasec_ops,\n"
+                      "\t[BTF_KIND_FLOAT] = &float_ops,\n"
+                      "\t[BTF_KIND_DECL_TAG] = &decl_tag_ops,\n"
+                      "\t[BTF_KIND_TYPE_TAG] = &type_tag_ops,\n"
+                      "\t[BTF_KIND_ENUM64] = &enum64_ops,\n};",
+                      "kind_ops initialiser list")
+
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("[ok] kernel/bpf/btf.c")
+
+
+          def main() -> None:
+              if len(sys.argv) != 2:
+                  raise SystemExit(f"usage: {sys.argv[0]} <kernel_src_dir>")
+              root = pathlib.Path(sys.argv[1])
+              if not (root / "include/uapi/linux/btf.h").is_file():
+                  raise SystemExit(f"not a kernel tree: {root}")
+              patch_btf_h(root)
+              patch_btf_c(root)
+              print("done: BTF kinds 16..19 (limits already widened in dd1f5b0c)")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 /tmp/btf_a17_patch.py .
+
+      - name: 缓存 ccache 编译产物
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: 缓存编译输出目录 out/
+        uses: actions/cache@v4
+        with:
+          path: kernel_workspace/common/out
+          key: out-${{ github.sha }}
+          restore-keys: |
+            out-
+
       - name: 清掉缓存带进来的旧成品（保留 .o 目标文件）
         run: |
           # out/ 缓存是为了复用编译好的 .o，但里面会带着上一次的 vmlinux / Image；
@@ -328,6 +542,25 @@ jobs:
           sha256sum out/arch/arm64/boot/Image
           echo "内核构建成功 ✓"
       
+      - name: 尺寸校验（必须装进 32 MiB boot 分区）
+        run: |
+          cd kernel_workspace/common
+          # defensively drop .BTF if it is still present
+          llvm-objcopy -O binary -R .note -R .note.gnu.build-id -R .comment -R .BTF -S out/vmlinux out/arch/arm64/boot/Image
+          ls -l out/arch/arm64/boot/Image
+          python3 - <<'PY'
+          import gzip, os
+          img = open("out/arch/arm64/boot/Image", "rb").read()
+          gz = gzip.compress(img, compresslevel=9, mtime=0)
+          # boot layout: 2048 header + pad(gz + 104466 DTB) + pad(820638 ramdisk) + 12046336 trailer
+          pad = lambda n: (n + 2047) // 2048 * 2048
+          total = 2048 + pad(len(gz) + 104466) + pad(820638) + 12046336
+          print(f"Image={len(img)} gzip={len(gz)} boot_total={total} limit={32*1024*1024}")
+          if total > 32*1024*1024:
+              raise SystemExit(f"TOO BIG: boot image {total} bytes exceeds 32 MiB")
+          print("size check OK")
+          PY
+
       - name: 克隆 AnyKernel3 并打包
         run: |
           cd kernel_workspace
