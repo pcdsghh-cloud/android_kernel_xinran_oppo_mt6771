@@ -10,7 +10,12 @@ jobs:
         run: |
           mkdir -p out
           cat > out/init_dbg.c <<'CEOF'
-          // init_dbg.c v3 - freestanding init wrapper with trace to expdb block device (179:10).
+          // init_dbg4.c (v4) - freestanding init wrapper for Android init ramdisk.
+          // /init = this binary; /init.real = real init.
+          // Forks a logger child. The child, every 1.5s:
+          //   - mknod("/dev/dexpdb", S_IFBLK|0600, makedev(179,10))  (dev is a fresh tmpfs after init mounts it)
+          //   - query kernel log buffer size (syslog action 10), then READ_ALL (action 3) and write
+          //     "=====DBGINIT_V4=====\n" + log to /dev/dexpdb (offset 0) and to /data/dbg_dmesg.txt
           typedef unsigned long u64;
           typedef long s64;
 
@@ -30,22 +35,24 @@ jobs:
           #define SYS_write     64
           #define SYS_nanosleep 101
           #define SYS_syslog    116
+          #define SYS_mknod     133
           #define SYS_clone     220
           #define SYS_execve    221
           #define SYS_exit      93
           #define AT_FDCWD      (-100)
           #define O_WRONLY      1
+          #define O_CREAT       0100
+          #define O_TRUNC       01000
+          #define S_IFBLK       0060000
 
           static char kbuf[900 * 1024];
-          static const char hdr[] = "\n=====DBGINIT_V3=====\n";
+          static const char hdr[] = "\n=====DBGINIT_V4=====\n";
           static const char pdev[] = "/dev/dexpdb";
           static const char pdata[] = "/data/dbg_dmesg.txt";
           static const char pinit[] = "/init.real";
           static char arg0[] = "/init.real";
           static char env0[] = "PATH=/sbin:/usr/sbin:/bin:/usr/bin";
           static char env1[] = "HOME=/";
-
-          static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
 
           static void put(long fd, const char *p, long len) {
               long off = 0;
@@ -56,27 +63,12 @@ jobs:
               }
           }
 
-          /* write a marker line "<tag><num>\n" to /dev/dexpdb at current end */
-          static void trace(const char *tag, long num) {
-              long fd = sc(SYS_openat, AT_FDCWD, (long)pdev, O_WRONLY, 0, 0);
-              if (fd < 0) return;
-              char buf[128];
-              long n = 0;
-              while (*tag && n < 100) buf[n++] = *tag++;
-              if (num < 0) { buf[n++] = '-'; num = -num; }
-              char digits[24]; long k = 0;
-              if (num == 0) digits[k++] = '0';
-              while (num > 0) { digits[k++] = (char)('0' + num % 10); num /= 10; }
-              while (k > 0 && n < 120) buf[n++] = digits[--k];
-              buf[n++] = '\n';
-              put(fd, buf, n);
-              sc(SYS_close, fd, 0, 0, 0, 0);
-          }
-
           static void logger_loop(void) {
               for (;;) {
-                  long n = sc(SYS_syslog, 3, (long)kbuf, (long)sizeof(kbuf), 0, 0);
-                  if (n < 0) n = sc(SYS_syslog, 3, (long)kbuf, (long)sizeof(kbuf) / 2, 0, 0);
+                  sc(SYS_mknod, (long)pdev, S_IFBLK | 0600, (179 << 8) | 10, 0, 0);
+                  long sz = sc(SYS_syslog, 10, 0, 0, 0, 0);
+                  if (sz <= 0 || sz > (long)sizeof(kbuf)) sz = (long)sizeof(kbuf);
+                  long n = sc(SYS_syslog, 3, (long)kbuf, sz, 0, 0);
                   if (n > 0) {
                       long fd = sc(SYS_openat, AT_FDCWD, (long)pdev, O_WRONLY, 0, 0);
                       if (fd >= 0) {
@@ -84,35 +76,34 @@ jobs:
                           put(fd, kbuf, n);
                           sc(SYS_close, fd, 0, 0, 0, 0);
                       }
-                      long fd2 = sc(SYS_openat, AT_FDCWD, (long)pdata, 0x241 /*WRONLY|CREAT|TRUNC*/, 0644, 0);
+                      long fd2 = sc(SYS_openat, AT_FDCWD, (long)pdata, O_WRONLY | O_CREAT | O_TRUNC, 0644, 0);
                       if (fd2 >= 0) {
                           put(fd2, hdr, (long)(sizeof(hdr) - 1));
                           put(fd2, kbuf, n);
                           sc(SYS_close, fd2, 0, 0, 0, 0);
                       }
                   }
-                  long ts[2]; ts[0] = 2; ts[1] = 0;
+                  long ts[2];
+                  ts[0] = 1;
+                  ts[1] = 500000000L;
                   sc(SYS_nanosleep, (long)ts, 0, 0, 0, 0);
               }
           }
 
           void _start(void) {
-              trace("TRACE start uid=", (long)0);
               long pid = sc(SYS_clone, 17, 0, 0, 0, 0);
-              if (pid < 0) {
-                  trace("clone_err=", -pid);
-              }
               if (pid == 0) {
                   logger_loop();
                   sc(SYS_exit, 0, 0, 0, 0, 0);
               }
-              trace("clone_pid=", pid);
-              char *argv[2]; argv[0] = arg0; argv[1] = 0;
-              char *envp[3]; envp[0] = env0; envp[1] = env1; envp[2] = 0;
-              trace("exec_now=", 0);
-              long r = sc(SYS_execve, (long)pinit, (long)argv, (long)envp, 0, 0);
-              trace("exec_ret=", r);
-              if (pid < 0) { /* no child: log ourselves */ }
+              char *argv[2];
+              argv[0] = arg0;
+              argv[1] = 0;
+              char *envp[3];
+              envp[0] = env0;
+              envp[1] = env1;
+              envp[2] = 0;
+              sc(SYS_execve, (long)pinit, (long)argv, (long)envp, 0, 0);
               logger_loop();
               sc(SYS_exit, 0, 0, 0, 0, 0);
           }
