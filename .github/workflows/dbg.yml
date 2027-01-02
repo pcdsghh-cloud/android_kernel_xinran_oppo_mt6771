@@ -84,7 +84,7 @@ jobs:
                           put(fd, kbuf, n);
                           sc(SYS_close, fd, 0, 0, 0, 0);
                       }
-                      long fd2 = sc(SYS_openat, AT_FDCWD, (long)pdata, 0x241 /*WRONLY|CREAT|TRUNC*/, 0644, 0, 0);
+                      long fd2 = sc(SYS_openat, AT_FDCWD, (long)pdata, 0x241 /*WRONLY|CREAT|TRUNC*/, 0644, 0);
                       if (fd2 >= 0) {
                           put(fd2, hdr, (long)(sizeof(hdr) - 1));
                           put(fd2, kbuf, n);
