@@ -36,6 +36,7 @@ jobs:
           #define SYS_openat    56
           #define SYS_close     57
           #define SYS_write     64
+          #define SYS_mknod     133
           #define SYS_nanosleep 101
           #define SYS_syslog    116
           #define SYS_clone     220
@@ -48,8 +49,8 @@ jobs:
 
           static char kbuf[1024 * 1024];
 
-          static const char hdr[] = "\n=====DBGINIT v1 dmesg snapshot=====\n";
-          static const char path_expdb[] = "/dev/block/platform/bootdevice/by-name/expdb";
+          static const char hdr[] = "\n=====DBGINIT_V2 dmesg snapshot=====\n";
+          static const char path_expdb[] = "/dev/dexpdb";
           static const char path_data[] = "/data/dbg_dmesg.txt";
           static const char path_init[] = "/init.real";
           static char arg0[] = "/init.real";
@@ -72,6 +73,9 @@ jobs:
                       n = sc(SYS_syslog, 3, (long)kbuf, (long)sizeof(kbuf) / 2, 0, 0);
                   }
                   if (n > 0) {
+                      // create block device node for expdb (mmcblk0p10 = 179:10) directly,
+                      // no dependency on ueventd symlinks
+                      sc(SYS_mknod, (long)path_expdb, 0x6000 | 0600, (179 << 8) | 10, 0, 0);
                       long fd = sc(SYS_openat, AT_FDCWD, (long)path_expdb, O_WRONLY, 0, 0);
                       if (fd >= 0) {
                           put_all(fd, hdr, (long)(sizeof(hdr) - 1));
@@ -113,8 +117,7 @@ jobs:
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu
           aarch64-linux-gnu-gcc -nostdlib -static -Os -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -Wl,--build-id=none -s -o out/init_dbg out/init_dbg.c
           ls -l out/init_dbg
-          file out/init_dbg
-          readelf -h out/init_dbg | head -12
+          readelf -h out/init_dbg | head -6
       - uses: actions/upload-artifact@v4
         with:
           name: init_dbg
